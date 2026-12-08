@@ -1,3 +1,8 @@
+This repository bundles Fizgig 9.8.9 (Apache-2.0) with the MOSS-Image edit
+patch, which adapts Chenkin-x/Moss-Image-Edit (GPL-3.0). The combined tree is
+distributed under GPL-3.0; see LICENSE. Fizgig's original Apache-2.0 license
+text is in LICENSES/Apache-2.0.txt. The text below is Fizgig's upstream notice.
+
 Fizgig — Klein 9B LoRA Trainer & Workbench
 Copyright 2026 Peter Neill
 

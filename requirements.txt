@@ -1,0 +1,79 @@
+# Fizgig - Independent Klein 9B LoRA Trainer
+
+# PyTorch 2.15 with CUDA 13.4 (supports RTX 30xx / 40xx / 50xx Blackwell)
+# Requires an NVIDIA driver for CUDA 13 (580+).
+# torch 2.15, not 2.10: with the gradient checkpoint inside a compiled block, 2.10's compile kept 7-10 full-width
+# activations per block for the backward pass, 2.15 keeps 2 (MOSS batch 3: 21 GB -> 6.7 GB, #221).
+--extra-index-url https://download.pytorch.org/whl/cu134
+torch==2.15.0
+torchvision==0.29.2
+
+# Training framework
+accelerate==1.6.0
+diffusers==0.32.1
+safetensors==0.5.3  # 0.4.5 had no cp313 wheel (forced a Rust source build on Python 3.13 / cold machines); 0.5.3 ships wheels for 3.12 + 3.13
+einops==0.7.0
+
+# Text encoder (Qwen3 for Klein; Qwen3-VL-4B for Krea 2 — needs transformers >= 4.57)
+transformers==4.57.6
+tokenizers==0.22.2
+sentencepiece==0.2.1
+
+# Optimizers
+bitsandbytes==0.50.2  # 0.48.2 has no CUDA 13.4 binary: NF4 / AdamW8bit fail on torch 2.15
+
+# MiniMax H3 "4-bit HQQ" base precision (rintic-13, #102). Pure-PyTorch use only; pulls in
+# just termcolor. Its setup.py spawns an optional CUDA-kernel build during egg_info unless
+# DISABLE_CUDA=1 is in the environment — every Fizgig install path sets that (uv_install_deps.py
+# for CUDA/docker, the ROCm scripts inline), so never install this line by hand without it.
+hqq==0.2.8.post1
+comfy-kitchen==0.2.31
+
+# torch.compile (inductor) backend — the Compile Blocks speedup needs it. Linux torch wheels
+# already depend on triton; Windows needs the community triton-windows build. Also needs the
+# MSVC C++ Build Tools on Windows (not pip-installable — the installer/update scripts check
+# and print the direct download link). If triton is missing or incompatible, compile bails
+# gracefully to eager with a console note; training still runs.
+# PINNED to what torch 2.15 pairs with (the Linux torch wheel depends on triton 3.9; on Windows
+# triton-windows 3.7.0.post26 is the build shipped with torch 2.15 elsewhere). Unpinned, a fresh install picked up triton-windows 3.8 (built for a
+# newer torch) and Krea 2 previews hung inside torch.compile with no log line (a YouTube
+# report, 5 Sep 2026). Bump together with torch.
+triton-windows==3.7.0.post26 ; sys_platform == 'win32'
+
+# Dataset config
+toml==0.10.2
+voluptuous==0.15.2
+
+# Image processing
+pillow==13.0.0  # the only release fixing GHSA-g4qv-2jxx-769h: a PNG's eXIf chunk makes EXIF parsing quadratic - 3.5 s for one 1.5 MB picture on 12.3.0, and every picture in a training folder goes through it
+numpy>=1.26.4,<3  # range, not a hard pin — over-constraining numpy breaks pip resolution on some setups (issue #4). torch 2.10 supports numpy 1.26+ and 2.x.
+opencv-python==4.10.0.84
+ai-edge-litert>=2.2,<3  # Image Prep's Make masks: runs Google's person segmenter (16 MB, downloaded on first use) on the CPU; numpy-only, wheels for Python 3.10-3.14
+pywebview>=5,<7  # the app window around the web UI (--app): WebView2 on Windows, GTK/WebKit or Qt on Linux
+soundfile>=0.12,<1  # song lengths in the web UI (reads WAV / FLAC / MP3 headers); bundles libsndfile, no build
+imageio-ffmpeg>=0.5  # bundled ffmpeg → LoRA Royale exports web-standard H.264 MP4 (Reddit/X/IG), no system ffmpeg needed
+
+# Logging and monitoring
+tensorboard==2.20.0
+tqdm==4.67.1
+
+# HuggingFace
+huggingface-hub==0.34.3
+hf_xet>=1.0  # Xet-backed repos (Comfy-Org/Krea-2 is one) transfer much faster with this than
+             # over plain HTTP — it matters on the 26 GB RAW DiT that fetch_models pulls. Purely
+             # an accelerator: without it huggingface-hub falls back to HTTP and still works.
+
+# Face detection (for data preparation)
+insightface>=0.7.0
+onnxruntime>=1.15.0
+
+# AI Captioning (Florence-2)
+timm>=0.9.0
+
+# Misc
+pyyaml==6.0.3
+packaging==25.0  # Explicit — used by src/fizgig/training/trainer.py for Version parsing
+
+# Status bar / system metrics
+psutil>=5.9  # system-RAM checks (sample-model cache) + status bar
+nvidia-ml-py>=12.0  # fast GPU VRAM reads for the status bar (falls back to nvidia-smi)

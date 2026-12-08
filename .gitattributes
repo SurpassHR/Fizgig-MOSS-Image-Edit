@@ -1,0 +1,20 @@
+# core.autocrlf=true on Windows rewrites checked-out files to CRLF. That is fine for Python,
+# which does not care, and fatal for a shell script that runs inside a Linux container: the
+# kernel reads the shebang literally and fails with "bad interpreter: /usr/bin/env bash^M",
+# which looks nothing like a line-ending problem when you hit it.
+*.sh text eol=lf
+docker/entrypoint.sh text eol=lf
+Dockerfile text eol=lf
+docker/Dockerfile text eol=lf
+docker/Dockerfile.vast text eol=lf
+
+# Bundled tokenizer files must stay byte-exact — merges.txt is parsed line-by-line and a
+# CRLF checkout would poison the slow-tokenizer merges. -text disables all eol conversion.
+src/fizgig/assets/qwen3vl_tokenizer/** -text
+
+# Windows batch files are CRLF in every checkout and every ZIP, whatever the user's
+# core.autocrlf. cmd.exe misparses LF-only batch files - multi-line if (...) blocks and labels
+# drift - and on a multibyte codepage such as CP932 it fell apart completely (#147). Keep the
+# files themselves pure ASCII too: a UTF-8 dash in a REM line swallowed the next line there.
+*.bat text eol=crlf
+*.cmd text eol=crlf

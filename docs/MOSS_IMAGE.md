@@ -4,9 +4,9 @@
 
 MOSS-Image is OpenMOSS's 5B single-stream model for text-to-image, released 16 October 2026 under Apache-2.0. It renders text well (English and Chinese), and takes prompts of up to 4,096 tokens as well as JSON layout prompts that place text and objects.
 
-Fizgig trains it on the **Base** model, the checkpoint OpenMOSS recommend for training. It offers LoRAs, LoKRs, slider LoRAs, full fine-tunes, Multi Concept, DOP and Fizgig LoRA Isolation. Every workbench tool works with it: Repair Studio with Reuse unchanged blocks, LoRA Royale with seed and prompt travel, the Profiler and Extract. Saved LoRAs load in ComfyUI's standard LoRA loader. MOSS-Image came to Fizgig through @Murf-Code's pull request.
+Fizgig trains it on the **Base** model, the checkpoint OpenMOSS recommend for training. It offers LoRAs, LoKRs, edit and slider LoRAs, full fine-tunes, Multi Concept, DOP and Fizgig LoRA Isolation. Every workbench tool works with it: Repair Studio with Reuse unchanged blocks, LoRA Royale with seed and prompt travel, the Profiler and Extract. Saved LoRAs load in ComfyUI's standard LoRA loader. MOSS-Image came to Fizgig through @Murf-Code's pull request.
 
-**No edit LoRAs:** the released model is text-to-image only. Its technical report says it "does not directly condition on reference images or support image editing". The "layout editing" it shows is regenerating from an edited layout prompt.
+**Edit LoRAs (Fizgig's port):** the released model is text-to-image only - its technical report says it "does not directly condition on reference images or support image editing" - but its RoPE keeps a reference-index axis, and [Chenkin-x/Moss-Image-Edit](https://github.com/Chenkin-x/Moss-Image-Edit) (GPLv3) trains reference conditioning on it. Fizgig implements the same architecture in its own DiT code: the before-image is a VAE latent, the DiT packs `[text, ref, target]`, the reference runs at t = 0 and attends only itself, and text / target attend all three. Previews and the workbench cache the reference's K/V once per render. Train on before / after pairs (Edit pairs card): the caption is the instruction ("make it dusk"). This is new and local to Fizgig: start with the **Edit** preset at 0.25 MP and judge it on previews.
 
 ## Getting set up
 
@@ -42,6 +42,8 @@ python -m fizgig.scripts.fetch_models --family moss_image
 | **MOSS-Image Standard** | 32 | Adaptive, 1e-4 to 2e-4 | 70 | 1 MP |
 | **MOSS-Image Style** | 16 | 5e-5 | 50 | 1 MP |
 | **MOSS-Image Slider** | 8 | 2e-4 | 20 | 1 MP |
+| **MOSS-Image Edit** | 16 | 1e-4 | 20 | 0.25 MP |
+| **MOSS-Image Edit Strong** | 32 | 1e-4 | 20 | 0.5 MP |
 | **MOSS-Image Fine-tune** | — | 1e-5 | rotations | 1 MP |
 
 - **Size:** Standard trains at 1 MP, the size MOSS-Image finished its training at. **Fast** is Standard at 0.25 MP and rank 16: much quicker steps and less memory, and it performs very well on face-cropped datasets (Image Prep's face crop).

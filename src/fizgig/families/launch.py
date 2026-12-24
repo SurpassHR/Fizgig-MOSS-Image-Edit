@@ -1443,7 +1443,9 @@ def _preview_flags(desc, st, plan, cmd):
     samples_dir = st.get("samples_dir") or os.path.join(_s(st.get("LORA_OUTPUT_DIR")), "sample")
     prompts = None
     own_seeds = []                        # each Samples-tab prompt's own --seed, None = the Seed box's
-    if edit_on(desc, st):              # edit previews: the edit instruction, not the Samples-tab prompts
+    reference_dir = _s(sm.get("reference_dir"))
+    if edit_on(desc, st) and not reference_dir:
+        # edit previews: the edit instruction, not the Samples-tab prompts
         instr = edit_instructions(st)
         if instr:
             prompts = os.path.join(samples_dir, f"{desc.key}_edit_prompt.txt")
@@ -1499,6 +1501,14 @@ def _preview_flags(desc, st, plan, cmd):
                 "--text_encoder", _model(st, desc, "text_encoder"),
                 "--sample_width", str(sm.get("width") or "").strip() or str(desc.preview_width),
                 "--sample_height", str(sm.get("height") or "").strip() or str(desc.preview_height)]
+        if reference_dir:
+            out += ["--sample_reference_dir", reference_dir]
+            pairing = _s(sm.get("pairing")) or "first_only"
+            if pairing in ("first_only", "one_to_one", "matrix"):
+                out += ["--sample_pairing", pairing]
+            max_outputs = _s(sm.get("max_outputs"))
+            if max_outputs.isdigit() and int(max_outputs) > 0:
+                out += ["--sample_max_outputs", max_outputs]
         if turbo_steps and turbo_steps.isdigit():
             out += ["--sample_steps", turbo_steps]
         if st.get("FAMILY_PREVIEW_SMALL") and getattr(desc, "preview_small_card_option", 0):
@@ -1533,7 +1543,7 @@ def _preview_flags(desc, st, plan, cmd):
         else:
             for kf, p in frames.items():          # First / Last frame: clip previews start / end on them (#376)
                 out += [f"--sample_{kf}_frame", p]
-        if edit_on(desc, st):
+        if edit_on(desc, st) and not reference_dir:
             ref = _s(st.get("FAMILY_EDIT_REF"))
             if not ref:
                 try:

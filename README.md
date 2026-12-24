@@ -1,3 +1,5 @@
+> **Unofficial fork build.** This is Fizgig 10.0.0 with the local MOSS-Image edit-training patch and Hugging Face upload/sample-reference changes on top of upstream. It is not an upstream Fizgig release. The standalone patch is in [`patches/`](patches/) and the port notes are in [`MOSS_IMAGE_EDIT.md`](MOSS_IMAGE_EDIT.md). The combined tree is GPL-3.0; see [NOTICE](NOTICE).
+
 <h1 align="center">Fizgig — LoRA & Fine-tune Studio for Klein 9B, Flux 3 Image Klein, Fibo 2.0, Krea 2, MiniMax H3, Vimoo 1.0 Lite, Qwen Image 2.1, MOSS-Image, Ideogram 4.6, SenseNova U1.6, Z-Image Turbo &amp; Base, SDXL &amp; Anima</h1>
 
 <p align="center">

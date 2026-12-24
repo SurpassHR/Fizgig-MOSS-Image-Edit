@@ -11,10 +11,11 @@
   Toolkit's shift-5 uniform. The LoRA trains all 42 blocks, block 22 included (leaving it out, as AI Toolkit does,
   cost likeness in A/B runs: the positive branch always runs it)
 * sampling: the reference's snapped shift-5 schedule, Euler, CFG 3 with block 22 skipped in the negative branch
-
-No edit training: the released checkpoints are text-to-image only (technical report section 8, "does not directly
-condition on reference images or support image editing"; the pipeline's defaults "match the finalized dense
-MOSSImage model, not ... reference-image variants").
+* editing (Chenkin-x/Moss-Image-Edit): before / after pairs train a reference-conditioned LoRA. The reference is a
+  VAE latent only (the Qwen encoder never sees it); the DiT packs [text, ref, target], the reference at t = 0 and
+  attending only itself, the text and target attending all three. Previews and the workbench prefill the reference's
+  K/V once per render (model.prepare_reference_cache). The released Base is text-to-image only, so this is an
+  architectural extension of it, not a supported checkpoint behaviour (report section 8).
 """
 import logging
 import math
@@ -60,6 +61,7 @@ def mu_for_clean_share(pct):
 
 class MOSSImageDriver(FamilyDriver):
     _plain_reads = False         # load_dit's file read: plain reads (the preview checkpoint, beside the training model)
+    supports_references = True   # edit pairs: the before-image is a VAE latent, never text
 
     # ---- models ---------------------------------------------------------------------------------
     def load_dit(self, path, device):
@@ -218,6 +220,13 @@ class MOSSImageDriver(FamilyDriver):
     def encode_text(self, te, captions):
         return [{"hidden_states": h} for h in te.encode(captions)]
 
+    def load_reference_text_encoder(self, path, device):
+        return self.load_text_encoder(path, device)
+
+    def encode_text_with_references(self, te, captions, references):
+        """MOSS-Image's references are latents: the Qwen text encoder never sees them."""
+        return self.encode_text(te, captions)
+
     # ---- training -------------------------------------------------------------------------------
     @staticmethod
     def _sample_t(generator, min_t, max_t, mu=T_MU):
@@ -312,10 +321,14 @@ class MOSSImageDriver(FamilyDriver):
             loss = with_prior(loss, prior, base, (pred - base).pow(2).mean(dim=1)[None], w, None)
         return loss, {"t": t}
 
+    def _forward_edit(self, dit, xt, t, cond, refs):
+        hidden = cond["hidden_states"]
+        hidden = hidden if hidden.dim() == 3 else hidden[None]
+        tt = torch.tensor([t * S.TRAIN_STEPS], device=xt.device)
+        return dit.forward_edit(xt, tt, hidden.to(xt.device), [r.float().to(xt.device) for r in refs])
+
     def training_loss(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, refs=None, diff_ref=None,
                       diff_weight=0.0, loss_mask=None, prior=None):
-        if refs:
-            raise RuntimeError("MOSS-Image has no edit (reference-image) conditioning")
         x0 = latents.float()
         noise = torch.randn(x0.shape, generator=generator).to(x0.device)
         t = self._sample_t(generator, min_t, max_t, self._t_mu())
@@ -327,8 +340,9 @@ class MOSSImageDriver(FamilyDriver):
                                   generator)
             if out is not None:
                 return out
-        base = prior_base(prior, loss_mask, lambda: self._forward(dit, xt, t, cond))
-        pred = self._forward(dit, xt, t, cond).float()
+        forward = (lambda: self._forward_edit(dit, xt, t, cond, refs)) if refs else (lambda: self._forward(dit, xt, t, cond))
+        base = prior_base(prior, loss_mask, forward)
+        pred = forward().float()
         target = noise - x0
         wgt = None
         if diff_ref is not None and diff_weight > 0.0:
@@ -413,8 +427,6 @@ class MOSSImageDriver(FamilyDriver):
     @torch.no_grad()
     def generate(self, dit, cond, width, height, *, steps, seed, cfg=1.0, neg_cond=None, sigmas=None, options=(),
                  noise=None, on_step=None, refs=None):
-        if refs:
-            raise RuntimeError("MOSS-Image has no edit (reference-image) conditioning")
         if sigmas is not None and len(sigmas) not in (steps, steps + 1):
             sigmas = None                   # an explicit schedule only applies at its own step count
         # the description's default sampler under the caller's options (training previews pass none)
@@ -427,7 +439,8 @@ class MOSSImageDriver(FamilyDriver):
         return S.sample(dit, self._real_tokens(cond), height, width, steps=steps, seed=seed, cfg=cfg, neg_text=neg,
                         noise=noise, on_step=on_step, sigmas=sigmas, shift=float(opts.get("shift", S.SHIFT)),
                         uncond_skip=skip, sampler=str(opts.get("sampler", "euler")),
-                        scheduler=str(opts.get("schedule", "reference")), slg_end=float(opts.get("slg_end", 1.0)))
+                        scheduler=str(opts.get("schedule", "reference")), slg_end=float(opts.get("slg_end", 1.0)),
+                        refs=refs)
 
     def pad_conditioning(self, conds):
         """Prompt travel (LoRA Royale): prompts zero-padded to one length with a mask of each one's real tokens.

@@ -1102,7 +1102,9 @@ class WorkbenchEngine:
         """The activation cache for this render, or None (Turbo off, no family cache, a streamed DiT, or a render
         generate_preview did not set up: prompt / seed travel, the baseline)."""
         if not self.turbo_preview or self._act_ctx is None or getattr(self, "swapped", 0) or self.dit is None \
-                or self.frank is not None:     # Frankenstein mode rewrites the blocks themselves: nothing to reuse
+                or self.frank is not None or self.reference_kind == "edit":
+            # Frankenstein mode rewrites the blocks themselves, and an edit render carries a reference branch per
+            # block: nothing the slider-only replay can reuse
             return None
         if self._act is None:
             from fizgig.families.act_cache import ActivationCache

@@ -85,16 +85,23 @@ def _text(hidden, device):
 
 @torch.no_grad()
 def sample(dit, text, height, width, *, steps, seed, cfg=3.0, neg_text=None, noise=None, on_step=None, sigmas=None,
-           shift=SHIFT, uncond_skip=UNCOND_SKIP, sampler="euler", scheduler="reference", slg_end=1.0):
+           shift=SHIFT, uncond_skip=UNCOND_SKIP, sampler="euler", scheduler="reference", slg_end=1.0, refs=None):
     """-> denoised latents [1, 128, h, w] fp32. text / neg_text: cached (L, 4096) hidden states. sigmas: an explicit
     schedule (a speed LoRA's), used as given with 0 appended if missing. sampler: "euler" or "res_multistep".
     scheduler: "reference" (the diffusers pipeline's snapped grid) or "simple" (ComfyUI's, with its res_multistep as
     it is). slg_end: the negative branch skips uncond_skip while sigma >= slg_sigma_end(slg_end) - ComfyUI's
-    SkipLayerGuidanceDiTSimple end_percent (1.0 = every step, the reference)."""
+    SkipLayerGuidanceDiTSimple end_percent (1.0 = every step, the reference).
+
+    refs: an edit's reference latents ([1, 128, h, w] each). The reference branch is prefilled ONCE (its K/V per block,
+    at t = 0) and reused by every step and by both CFG branches: it carries no text, so the positive and negative
+    branches share it. SLG's layer skip is off while refs are given: the reference branch has no skip, and a skip on
+    the body alone would leave the cached reference states inconsistent."""
     from fizgig.minimax.sampling import _res_multistep_coeffs
     device = next(dit.parameters()).device
     h, w = latent_hw(height, width)
-    x = (initial_noise(seed, height, width) if noise is None else noise.float().reshape(1, 128, h, w)).to(device)
+    channels = int(getattr(dit, "latent_channels", 128))
+    x = (initial_noise(seed, height, width) if noise is None
+         else noise.float().reshape(1, channels, h, w)).to(device)
     if sigmas is not None:
         sched = torch.tensor(list(sigmas), dtype=torch.float32)
         if float(sched[-1]) != 0.0:
@@ -107,6 +114,10 @@ def sample(dit, text, height, width, *, steps, seed, cfg=3.0, neg_text=None, noi
     pos = _text(text, device)
     use_cfg = cfg != 1.0 and neg_text is not None
     neg = _text(neg_text, device) if use_cfg else None
+    if torch.is_tensor(refs):
+        refs = [refs]
+    edit_refs = [r.float().to(device) for r in (refs or ())]
+    cache = dit.prepare_reference_cache(edit_refs) if edit_refs else None
     n = len(sched) - 1
     prev = None                                      # res_multistep's previous denoised estimate
     for i in range(n):
@@ -114,10 +125,14 @@ def sample(dit, text, height, width, *, steps, seed, cfg=3.0, neg_text=None, noi
             on_step(i, n)
         s, s_next = float(sched[i]), float(sched[i + 1])
         t = torch.tensor([s * TRAIN_STEPS], device=device)
-        v = dit(x, t, pos).float()                   # CFG combines fp32 predictions, as the reference
+        v = (dit.forward_edit(x, t, pos, edit_refs, cache=cache) if cache is not None
+             else dit(x, t, pos)).float()                # CFG combines fp32 predictions, as the reference
         if use_cfg:
-            skip = uncond_skip if (uncond_skip and s >= skip_down_to) else ()
-            vu = dit(x, t, neg, skip_layers=skip).float()
+            if cache is not None:
+                vu = dit.forward_edit(x, t, neg, edit_refs, cache=cache).float()   # the same reference cache
+            else:
+                skip = uncond_skip if (uncond_skip and s >= skip_down_to) else ()
+                vu = dit(x, t, neg, skip_layers=skip).float()
             v = vu + cfg * (v - vu)
         denoised = x - s * v
         # on the reference grid, second order only where the previous step was at least half as long (in log sigma):

@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, urlparse
 from fizgig.dataset.masks import is_mask_file, mask_for_stem
 from fizgig.families import form, launch
 from fizgig.families.registry import get as get_family, training_families
-from fizgig.web import captions, history, oom
+from fizgig.web import captions, hf_upload, history, oom
 from fizgig.web import queue as webqueue
 from fizgig.web import prep_jobs
 from fizgig.families import refmod
@@ -1337,6 +1337,7 @@ _SIZE_KEYS = ("DATASET_MEGAPIXELS", "CLIP_MEGAPIXELS")
 # new one, logged); the rest trains on as it was
 _RESUME_SAMPLE_KEYS = ("SAMPLE_PROMPT", "SAMPLE_SEED", "SAMPLE_WIDTH", "SAMPLE_HEIGHT", "SAMPLE_STEPS",
                        "SAMPLE_CFG_SCALE", "FAMILY_TURBO_STRENGTH", "FAMILY_TURBO_ON", "SAMPLE_CHECKPOINT",
+                       "SAMPLE_REFERENCE_DIR", "SAMPLE_PAIRING", "SAMPLE_MAX_OUTPUTS",
                        "FAMILY_TURBO_STEPS", "FAMILY_TURBO_PACE",                          # H3's Turbo row
                        "SAMPLE_FIRST_FRAME", "SAMPLE_LAST_FRAME",                          # H3's First / Last frame
                        "FAMILY_PREVIEW_LOOK",                                              # + the SFT look tick
@@ -2686,7 +2687,9 @@ def _audio_seconds(path):
 
 
 # a preview: <run>_e<epoch>_<prompt>_<time>_<seed>[_s<strength %>].<ext> (families/train.py)
-_SAMPLE_NAME = re.compile(r"^(?P<run>.+)_e(?P<epoch>\d{6})_(?P<idx>\d{2})_\d+_\d+(?:_s(?P<s>\d{3}))?\.\w+$")
+_SAMPLE_NAME = re.compile(
+    r"^(?P<run>.+)_e(?P<epoch>\d{6})(?:_r(?P<ref>\d{2}))?_(?P<idx>\d{2})_\d+_\d+(?:_s(?P<s>\d{3}))?\.\w+$"
+)
 
 
 def preview_labels(mode) -> dict:
@@ -2741,7 +2744,7 @@ def run_trigger(name) -> str:
     return ""
 
 
-_SAMPLE_STAMP = re.compile(r"_e\d{6}_\d{2}_(\d{14})_\d+(?:_s\d{3})?\.\w+$")
+_SAMPLE_STAMP = re.compile(r"_e\d{6}(?:_r\d{2})?_\d{2}_(\d{14})_\d+(?:_s\d{3})?\.\w+$")
 
 
 def round_prompts(sample_dir, name) -> list:
@@ -4357,6 +4360,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._stream(p, attachment=False, keep=bool((qs.get("v") or [""])[0]))
         if path == "/api/checkpoints":
             return self._checkpoints((qs.get("dir") or [""])[0], (qs.get("run") or [""])[0])
+        if path == "/api/runs/hf_status":
+            lora_q = (qs.get("lora") or [""])[0].strip()
+            run_id_q = (qs.get("run_id") or [""])[0].strip()
+            from pathlib import Path as _Path
+            return self.json(hf_upload.read_status(_Path(STATE_FILE).parent, lora=lora_q, run_id=run_id_q))
+        if path == "/api/runs/hf_restore_status":
+            lora_q = (qs.get("lora") or [""])[0].strip()
+            run_id_q = (qs.get("run_id") or [""])[0].strip()
+            from pathlib import Path as _Path
+            return self.json(hf_upload.read_restore_status(_Path(STATE_FILE).parent, lora=lora_q, run_id=run_id_q))
         if path == "/api/outputs":
             return self.json(list_outputs(fizgig_only=(qs.get("all") or ["0"])[0] != "1"))
         if path == "/api/outputs/previews":
@@ -5052,6 +5065,119 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/queue/hold":
                 webqueue.hold("Held by you. Press Start queue to carry on.")
                 return self.json({"ok": True})
+            if path == "/api/runs/upload_hf":
+                from pathlib import Path as _Path
+                run_id = str(b.get("run_id") or b.get("id") or "").strip()
+                lora_name = str(b.get("lora") or "").strip()
+                out_dir = str(b.get("output_dir") or "").strip()
+                dataset_dir = str(b.get("dataset_dir") or "").strip()
+                edit_dir = str(b.get("edit_dir") or "").strip()
+                sample_ref_dir = str(b.get("sample_ref_dir") or "").strip()
+                rec = (history.get(run_id) or {}) if run_id else {}
+                rec_vals = rec.get("values") if isinstance(rec.get("values"), dict) else {}
+                if not out_dir and rec:
+                    out_dir = str(rec.get("output_dir") or "").strip()
+                    if not lora_name:
+                        lora_name = str(rec.get("lora") or "").strip()
+                if not dataset_dir and rec:
+                    dataset_dir = str(rec.get("image_folder") or "").strip()
+                if not edit_dir and rec_vals:
+                    edit_dir = str(rec_vals.get("FAMILY_EDIT_DIR") or "").strip()
+                if not sample_ref_dir and rec_vals:
+                    sample_ref_dir = str(rec_vals.get("SAMPLE_REFERENCE_DIR") or "").strip()
+                if not out_dir and lora_name:
+                    matched = next(
+                        (r for r in list_outputs(fizgig_only=False).get("runs", [])
+                         if str(r.get("name") or "") == lora_name),
+                        None,
+                    )
+                    if matched:
+                        out_dir = str(matched.get("folder") or "").strip()
+                if not out_dir:
+                    out_dir = default_output_dir()
+                inc = b.get("include") if isinstance(b.get("include"), dict) else {}
+                try:
+                    res = hf_upload.start_background_upload(
+                        output_dir=_Path(out_dir),
+                        user_data_dir=_Path(STATE_FILE).parent,
+                        lora=lora_name,
+                        repo=str(b.get("repo") or ""),
+                        path_template=str(b.get("path") or "{dataset}/{lora}"),
+                        dataset=str(b.get("dataset") or ""),
+                        target=str(b.get("target") or ""),
+                        private=bool(b.get("private", True)),
+                        include_loras=bool(inc.get("loras", True)),
+                        include_samples=bool(inc.get("samples", True)),
+                        include_states=bool(inc.get("states", False)),
+                        include_dataset=bool(inc.get("dataset", True)),
+                        dataset_dir=dataset_dir,
+                        edit_dir=edit_dir,
+                        sample_ref_dir=sample_ref_dir,
+                        delete_after_upload=bool(b.get("delete_after_upload", False)),
+                        run_id=run_id,
+                        executor=str(b.get("executor") or "auto"),
+                    )
+                    return self.json(res, 200)
+                except ValueError as exc:
+                    return self.json({"error": str(exc)}, 400)
+            if path == "/api/runs/restore_hf":
+                from pathlib import Path as _Path
+                out_dir = str(b.get("output_dir") or "").strip() or default_output_dir()
+                ds_dir = str(b.get("datasets_dir") or "").strip() or str(_Path(out_dir).parent / "datasets")
+                raw_ds_paths = b.get("dataset_repo_paths") if isinstance(b.get("dataset_repo_paths"), list) else []
+                raw_vals = b.get("values") if isinstance(b.get("values"), dict) else {}
+                def _reg_hist(rec):
+                    state_dir_str = str(rec.get("state_dir") or "").strip()
+                    safe_started = None
+                    if state_dir_str and os.path.isdir(state_dir_str):
+                        try:
+                            safe_started = max(0.0, os.path.getmtime(state_dir_str) - 60.0)
+                        except OSError:
+                            safe_started = None
+                    existing = history.get(str(rec.get("id") or "")) if rec.get("id") else None
+                    if existing:
+                        history.set_values(existing["id"], rec.get("values") or {})
+                        history.set_field(existing["id"], "image_folder", rec.get("image_folder") or "")
+                        history.set_field(existing["id"], "output_dir", rec.get("output_dir") or "")
+                        if safe_started is not None:
+                            history.set_field(existing["id"], "started_at", safe_started)
+                        history.end(existing["id"], "finished", progress={"epoch": rec.get("epochs") or 0})
+                        return existing["id"]
+                    new_id = history.start(
+                        "web",
+                        rec.get("family") or "",
+                        rec.get("lora") or "",
+                        rec.get("output_dir") or "",
+                        rec.get("image_folder") or "",
+                        rec.get("values") or {},
+                        resume=False,
+                    )
+                    if safe_started is not None:
+                        history.set_field(new_id, "started_at", safe_started)
+                    history.end(new_id, "finished", progress={"epoch": rec.get("epochs") or 0})
+                    return new_id
+                try:
+                    res = hf_upload.start_background_restore(
+                        output_dir=_Path(out_dir),
+                        datasets_dir=_Path(ds_dir),
+                        user_data_dir=_Path(STATE_FILE).parent,
+                        lora=str(b.get("lora") or ""),
+                        repo=str(b.get("repo") or ""),
+                        state_repo_path=str(b.get("state_repo_path") or ""),
+                        dataset_repo_paths=[str(p) for p in raw_ds_paths],
+                        run_id=str(b.get("run_id") or b.get("id") or ""),
+                        family=str(b.get("family") or ""),
+                        values=raw_vals,
+                        image_folder=str(b.get("image_folder") or ""),
+                        epochs=int(b.get("epochs") or 0),
+                        register_only=bool(b.get("register_only", False)),
+                        force=bool(b.get("force", False)),
+                        executor=str(b.get("executor") or "fizgig-host"),
+                        register_history_fn=_reg_hist,
+                    )
+                    return self.json(res, 200)
+                except ValueError as exc:
+                    return self.json({"error": str(exc)}, 400)
             if path == "/api/runs/delete":              # Delete run: asks first (confirm false = what it'd delete)
                 if b.get("keep"):           # Delete, keep the newest 5 epochs ("all": every epoch) - their files stay
                     r = trim_run(str(b.get("id") or ""), confirm=bool(b.get("confirm")),

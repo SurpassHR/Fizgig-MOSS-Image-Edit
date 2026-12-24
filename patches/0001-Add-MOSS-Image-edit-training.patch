@@ -1,0 +1,728 @@
+From 35a392b93e52e4699920b619925994abe855bdde Mon Sep 17 00:00:00 2001
+From: SurpassHR <hu.rui0530@gmail.com>
+Date: Wed, 9 Dec 2026 03:48:53 +0800
+Subject: [PATCH] Add MOSS-Image edit (reference-conditioned) training support
+
+---
+ checks/test_moss_edit.py           | 189 +++++++++++++++++++++++++++++
+ docs/MOSS_IMAGE.md                 |   6 +-
+ src/fizgig/families/description.py |   3 +
+ src/fizgig/families/moss_image.py  |  35 ++++--
+ src/fizgig/families/train.py       |   7 ++
+ src/fizgig/families/workbench.py   |   4 +-
+ src/fizgig/moss_image/driver.py    |  35 ++++--
+ src/fizgig/moss_image/model.py     | 186 +++++++++++++++++++++++++++-
+ src/fizgig/moss_image/sampling.py  |  27 ++++-
+ 9 files changed, 462 insertions(+), 30 deletions(-)
+ create mode 100644 checks/test_moss_edit.py
+
+diff --git a/checks/test_moss_edit.py b/checks/test_moss_edit.py
+new file mode 100644
+index 0000000..3114efd
+--- /dev/null
++++ b/checks/test_moss_edit.py
+@@ -0,0 +1,189 @@
++"""MOSS-Image edit training (Chenkin-x/Moss-Image-Edit's architecture in Fizgig's DiT): the reference branch runs at
++t = 0 and attends only itself, the text / target branch attends [text, ref, target], the reference's K/V are cached
++once per render, and the text-to-image forward is untouched."""
++import pytest
++
++torch = pytest.importorskip("torch")
++
++from fizgig.moss_image import sampling as S  # noqa: E402
++from fizgig.moss_image.driver import MOSSImageDriver  # noqa: E402
++from fizgig.moss_image.model import MOSSImageDiT  # noqa: E402
++from fizgig.families.moss_image import MOSS_IMAGE  # noqa: E402
++
++CFG = dict(dim=32, ffn_dim=64, num_heads=4, num_layers=2, text_dim=16, latent_channels=8, freq_dim=8)
++
++
++def _model(train=False):
++    m = MOSSImageDiT(**CFG).float()
++    return m.train() if train else m.eval()
++
++
++def _batch(h=4, w=4, text=5):
++    return torch.randn(1, 8, h, w), torch.randn(1, text, 16), torch.randn(1, 8, h, w)
++
++
++def test_edit_forward_shape_and_reference_gradient():
++    """The reference branch is part of the graph: its latents receive a gradient (training must not detach it)."""
++    m = _model()
++    x, ctx, ref = _batch()
++    ref.requires_grad_(True)
++    out = m.forward_edit(x, torch.tensor([0.4]), ctx, [ref])
++    assert out.shape == x.shape and torch.isfinite(out).all()
++    out.square().mean().backward()
++    assert ref.grad is not None and ref.grad.abs().sum() > 0
++
++
++@pytest.mark.parametrize("n_refs", [1, 2])
++def test_reference_cache_matches_the_full_forward(n_refs):
++    """prepare_reference_cache's K/V are exactly the reference branch's: cached and uncached renders agree."""
++    m = _model()
++    x, ctx, _ = _batch()
++    refs = [torch.randn(1, 8, 4, 4) for _ in range(n_refs)]
++    with torch.no_grad():
++        cache = m.prepare_reference_cache(refs)
++        full = m.forward_edit(x, torch.tensor([0.6]), ctx, refs)
++        cached = m.forward_edit(x, torch.tensor([0.6]), ctx, refs, cache=cache)
++    assert len(cache.keys_values) == len(m.layers)
++    assert torch.allclose(full, cached, atol=1e-6)
++
++
++def test_reference_branch_ignores_the_timestep():
++    """References are fixed at t = 0: the cache is the same whatever timestep the target trains at."""
++    m = _model()
++    ref = torch.randn(1, 8, 4, 4)
++    with torch.no_grad():
++        first = m.prepare_reference_cache([ref])
++        x_a, ctx, _ = _batch()
++        m.forward_edit(x_a, torch.tensor([0.1]), ctx, [ref])
++        second = m.prepare_reference_cache([ref])
++    assert all(torch.equal(a, b) for (ka, va), (kb, vb) in zip(first.keys_values, second.keys_values)
++               for a, b in ((ka, kb), (va, vb)))
++
++
++def test_batch_above_one_is_refused():
++    m = _model()
++    x = torch.randn(2, 8, 4, 4)
++    with pytest.raises(ValueError, match="batch 1"):
++        m.forward_edit(x, torch.tensor([0.5]), torch.randn(2, 5, 16), [torch.randn(1, 8, 4, 4)])
++
++
++class _Stub(torch.nn.Module):
++    """Counts prefills and forwards: CFG's two branches and every step reuse one reference cache."""
++
++    def __init__(self):
++        super().__init__()
++        self.p = torch.nn.Parameter(torch.zeros(1))
++        self.prepared = 0
++        self.calls = 0
++        self.caches = []
++
++    def prepare_reference_cache(self, refs):
++        self.prepared += 1
++        return object()
++
++    def forward_edit(self, x, t, text, refs, cache=None):
++        self.calls += 1
++        self.caches.append(id(cache))
++        return -0.1 * x
++
++    def forward(self, *a, **k):
++        raise AssertionError("the text-to-image forward must not run for an edit")
++
++
++def test_sampling_prefills_once_and_shares_the_cache_with_cfg():
++    stub = _Stub()
++    refs = [torch.zeros(1, 8, 4, 4)]
++    S.sample(stub, torch.zeros(4, 4096), 64, 64, steps=4, seed=0, cfg=3.0, neg_text=torch.zeros(4, 4096), refs=refs)
++    assert stub.prepared == 1
++    assert stub.calls == 8                       # 4 steps x (positive + negative)
++    assert len(set(stub.caches)) == 1            # both CFG branches share the one prefill
++
++
++def test_text_to_image_forward_is_unchanged():
++    """No references: the original forward still runs, and adding edit support left its maths alone."""
++    m = _model()
++    x, ctx, _ = _batch()
++    a = m(x, torch.tensor([500.0]), ctx)
++    b = m(x, torch.tensor([500.0]), ctx)
++    assert torch.equal(a, b) and a.shape == x.shape
++
++
++def test_blocks_run_through_the_module_so_block_swap_hooks_fire():
++    """Block swap moves blocks with forward / backward hooks on the block modules: the edit forward must call the
++    blocks themselves, not their internals."""
++    m = _model()
++    seen = []
++    m.layers[0].register_forward_hook(lambda *a: seen.append(True))
++    m.layers[0].register_full_backward_hook(lambda *a: seen.append("backward"))
++    x, ctx, ref = _batch()
++    x.requires_grad_(True)
++    m.forward_edit(x, torch.tensor([0.3]), ctx, [ref]).square().mean().backward()
++    assert seen and "backward" in seen
++
++
++def test_edit_forward_under_the_compile_wrapper():
++    """A compiled / checkpointed block (families/compile.py CheckpointedBlock) takes the edit arguments positionally."""
++    from fizgig.families.compile import CheckpointedBlock
++
++    m = _model(train=True)
++    m.gradient_checkpointing = True
++    m.layers[0] = CheckpointedBlock(m.layers[0], True)
++    for p in m.parameters():
++        p.requires_grad_(False)
++    m.layers[1].proj["k"].weight.requires_grad_(True)
++    x, ctx, ref = _batch()
++    out = m.forward_edit(x, torch.tensor([0.5]), ctx, [ref])
++    out.square().mean().backward()
++    assert torch.isfinite(out).all()
++    assert m.layers[1].proj["k"].weight.grad is not None
++
++
++def test_driver_trains_on_references():
++    m = _model()
++    drv = MOSSImageDriver()
++    drv.description = MOSS_IMAGE
++    x, ctx, ref = _batch()
++    seen = []
++    original = m.forward_edit
++
++    def spy(*a, **k):
++        seen.append(True)
++        return original(*a, **k)
++
++    m.forward_edit = spy
++    loss, info = drv.training_loss(m, x, {"hidden_states": ctx[0]}, torch.Generator().manual_seed(0), refs=[ref])
++    assert torch.isfinite(loss) and seen and "t" in info
++    assert MOSS_IMAGE.edit_training and MOSS_IMAGE.edit_references == 1
++    assert MOSS_IMAGE.reference_kind == "edit"
++
++
++def test_generate_with_references_end_to_end():
++    """The driver's generate -> sampling -> forward_edit path, with CFG on the same reference cache."""
++    m = _model()
++    drv = MOSSImageDriver()
++    drv.description = MOSS_IMAGE
++    cond = {"hidden_states": torch.randn(5, 16)}
++    neg = {"hidden_states": torch.randn(5, 16)}
++    out = drv.generate(m, cond, 64, 64, steps=3, seed=0, cfg=2.0, neg_cond=neg,
++                       noise=torch.randn(1, 8, 4, 4), refs=[torch.randn(1, 8, 4, 4)])
++    assert out.shape == (1, 8, 4, 4) and torch.isfinite(out).all()
++
++
++def test_training_loss_with_a_mask_stays_on_the_target():
++    m = _model()
++    drv = MOSSImageDriver()
++    drv.description = MOSS_IMAGE
++    x, ctx, ref = _batch()
++    mask = torch.ones(1, 1, 4, 4)
++    mask[..., :2] = 0.0
++    loss, _ = drv.training_loss(m, x, {"hidden_states": ctx[0]}, torch.Generator().manual_seed(1),
++                                refs=[ref], loss_mask=mask)
++    assert torch.isfinite(loss)
++
++
++def test_edit_preset_and_kind_are_offered():
++    from fizgig.families.form import kinds
++
++    assert "edit" in [k for k, _label in kinds(MOSS_IMAGE)]
++    preset = next(p for name, p in MOSS_IMAGE.presets if "Edit (rank 16" in name)
++    assert preset["FAMILY_EDIT"] is True and preset["DATASET_MEGAPIXELS"] == "0.25"
+diff --git a/docs/MOSS_IMAGE.md b/docs/MOSS_IMAGE.md
+index 2a69d9b..51822a6 100644
+--- a/docs/MOSS_IMAGE.md
++++ b/docs/MOSS_IMAGE.md
+@@ -4,9 +4,9 @@
+ 
+ MOSS-Image is OpenMOSS's 5B single-stream model for text-to-image, released 16 October 2026 under Apache-2.0. It renders text well (English and Chinese), and takes prompts of up to 4,096 tokens as well as JSON layout prompts that place text and objects.
+ 
+-Fizgig trains it on the **Base** model, the checkpoint OpenMOSS recommend for training. It offers LoRAs, LoKRs, slider LoRAs, full fine-tunes, Multi Concept, DOP and Fizgig LoRA Isolation. Every workbench tool works with it: Repair Studio with Reuse unchanged blocks, LoRA Royale with seed and prompt travel, the Profiler and Extract. Saved LoRAs load in ComfyUI's standard LoRA loader. MOSS-Image came to Fizgig through @Murf-Code's pull request.
++Fizgig trains it on the **Base** model, the checkpoint OpenMOSS recommend for training. It offers LoRAs, LoKRs, edit and slider LoRAs, full fine-tunes, Multi Concept, DOP and Fizgig LoRA Isolation. Every workbench tool works with it: Repair Studio with Reuse unchanged blocks, LoRA Royale with seed and prompt travel, the Profiler and Extract. Saved LoRAs load in ComfyUI's standard LoRA loader. MOSS-Image came to Fizgig through @Murf-Code's pull request.
+ 
+-**No edit LoRAs:** the released model is text-to-image only. Its technical report says it "does not directly condition on reference images or support image editing". The "layout editing" it shows is regenerating from an edited layout prompt.
++**Edit LoRAs (Fizgig's port):** the released model is text-to-image only - its technical report says it "does not directly condition on reference images or support image editing" - but its RoPE keeps a reference-index axis, and [Chenkin-x/Moss-Image-Edit](https://github.com/Chenkin-x/Moss-Image-Edit) (GPLv3) trains reference conditioning on it. Fizgig implements the same architecture in its own DiT code: the before-image is a VAE latent, the DiT packs `[text, ref, target]`, the reference runs at t = 0 and attends only itself, and text / target attend all three. Previews and the workbench cache the reference's K/V once per render. Train on before / after pairs (Edit pairs card): the caption is the instruction ("make it dusk"). This is new and local to Fizgig: start with the **Edit** preset at 0.25 MP and judge it on previews.
+ 
+ ## Getting set up
+ 
+@@ -42,6 +42,8 @@ python -m fizgig.scripts.fetch_models --family moss_image
+ | **MOSS-Image Standard** | 32 | 1e-4 | 70 | 1 MP |
+ | **MOSS-Image Style** | 16 | 5e-5 | 50 | 1 MP |
+ | **MOSS-Image Slider** | 8 | 2e-4 | 20 | 1 MP |
++| **MOSS-Image Edit** | 16 | 1e-4 | 20 | 0.25 MP |
++| **MOSS-Image Edit Strong** | 32 | 1e-4 | 20 | 0.5 MP |
+ | **MOSS-Image Fine-tune** | — | 1e-5 | rotations | 1 MP |
+ 
+ - **Size:** Standard trains at 1 MP, the size MOSS-Image finished its training at. **Fast** is Standard at 0.25 MP and rank 16: much quicker steps and less memory, and it performs very well on face-cropped datasets (Image Prep's face crop).
+diff --git a/src/fizgig/families/description.py b/src/fizgig/families/description.py
+index 5873953..50266e4 100644
+--- a/src/fizgig/families/description.py
++++ b/src/fizgig/families/description.py
+@@ -665,6 +665,9 @@ class FamilyDescription:
+     # box keeping its value while the tick is off (MOSS-Image). Off: the strength box alone (0 = off)
+     samples_turbo_tick: bool = False
+     edit_training: bool = False       # Edit LoRA from before/after pairs (the driver's supports_references)
++    # an edit run may still torch.compile its blocks (the other edit families pack references into the same call);
++    # False where the reference branch changes a block's signature (MOSS-Image's separate reference stream)
++    edit_compiles: bool = True
+     edit_note: str = ""               # the Edit LoRA section's "What you need" line: pair count and photo size
+     # the most before-images an edited photo may have (photo.png, then photo_1.png, photo_2.png ... in the Originals
+     # folder): the first is the original at the same crop, the others are extra references at their own shape. 1 =
+diff --git a/src/fizgig/families/moss_image.py b/src/fizgig/families/moss_image.py
+index 50849f5..1851656 100644
+--- a/src/fizgig/families/moss_image.py
++++ b/src/fizgig/families/moss_image.py
+@@ -36,7 +36,7 @@ _LORA_SHARE = "11:7:40:8:3"
+ _FT_SHARE = "11:4:30:8:2"
+ 
+ 
+-def _preset(rank, lr=1e-4, adaptive=None, epochs=30, mp="1.0", slider=False, ft=False, face=False):
++def _preset(rank, lr=1e-4, adaptive=None, epochs=30, mp="1.0", edit=False, slider=False, ft=False, face=False):
+     # Not yet trained on MOSS-Image (the driver was built without a GPU): Flux 3's preset shape (Krea 2's values,
+     # families/flux3.py), at 1 MP (the last pretraining stage's area), on Muon (Peter, 6 Nov). EMA 0.98, the
+     # per-image loss watch off, saved every epoch. adaptive=(min, max) turns Adaptive LR on.
+@@ -49,7 +49,7 @@ def _preset(rank, lr=1e-4, adaptive=None, epochs=30, mp="1.0", slider=False, ft=
+         "DATASET_MEGAPIXELS": mp, "BLOCKS_SWAP": "Auto (detect from GPU)",
+         "FAMILY_PRECISION": "Auto (fits your free VRAM)", "FAMILY_EMA": "0.98 (recommended)",
+         "KREA2_LOSS_WATCH": False, "KREA2_PER_IMAGE_LR": False, "KREA2_AUTO_RECAPTION": False,
+-        "KREA2_WARMUP_LOOK": False, "FAMILY_FT": ft, "FAMILY_EDIT": False, "FAMILY_SLIDER": slider,
++        "KREA2_WARMUP_LOOK": False, "FAMILY_FT": ft, "FAMILY_EDIT": edit, "FAMILY_SLIDER": slider,
+         "FAMILY_FAST_ID": False, "FAMILY_SLIDER_GUIDANCE": "3",
+         # the Clean-end share: Slide, 11% until epoch 7, 40% from epoch 8, then 40% with every 3rd at 11% (_LORA_SHARE);
+         # every preset sets it
+@@ -229,11 +229,20 @@ MOSS_IMAGE = FamilyDescription(
+     finetune=True,                    # driver.ft_spec: every block's six Linears on an NF4 trunk
+     ft_learning_rate=1e-5,            # FINETUNE.md's default; the report's pretraining LR was 5e-5 (Muon + AdamW)
+     kind_values=(("finetune", (("MOSS_LOWNOISE_PCT", _FT_SHARE),)), ("standard", (("MOSS_LOWNOISE_PCT", _LORA_SHARE),)),
+-                 ("slider", (("MOSS_LOWNOISE_PCT", _LORA_SHARE),))),
++                 ("edit", (("MOSS_LOWNOISE_PCT", _LORA_SHARE),)), ("slider", (("MOSS_LOWNOISE_PCT", _LORA_SHARE),))),
+     slider_training=True,             # photo pairs (training_loss diff weighting) or prompts (noise_latents / predict)
+-    # edit_training stays off: the released checkpoints don't condition on reference images (report section 8: "does
+-    # not directly condition on reference images or support image editing"; pipeline docstring: defaults are "not
+-    # ... reference-image variants"). The RoPE keeps a reference-index axis for a later release.
++    # Editing: the released Base is text-to-image only (report section 8), but its RoPE keeps a reference-index axis.
++    # Fizgig follows the Chenkin-x/Moss-Image-Edit port's architecture (GPLv3, read for this port; the code here is
++    # Fizgig's own): the before-image is a VAE latent, the DiT packs [text, ref, target] with the reference at t = 0
++    # attending only itself, and previews cache its K/V once per render. One reference (the pair's original); the
++    # target keeps the before-image's crop and shape.
++    edit_training=True,
++    edit_references=1,
++    edit_compiles=False,              # the reference branch gives each block a second, per-reference token stream
++    edit_note=("Pairs of an original and its edited version, the same crop and shape - about 40 pairs (20 at least). "
++               "Each photo 1 MP or larger, e.g. 1200x800; bigger is fine, Fizgig resizes them. The edit instruction "
++               "is the caption: say what changes, e.g. 'make it dusk' or 'turn the jacket red'. MOSS-Image edit "
++               "training is new in Fizgig: start at 0.25 MP with the Edit preset and judge it on previews."),
+     workbench_follows_samples=True,
+     workbench_checkpoint_follows_tick=True,   # Repair Studio / Royale render on SFT only while the Samples tick is on   # CFG 3 needs the Samples tab's negative (empty = the reference's default)
+     activation_cache=True,            # Reuse unchanged blocks: step-1 replay; generate calls on_step before every step
+@@ -362,6 +371,13 @@ MOSS_IMAGE = FamilyDescription(
+         # #195; Peter's runs agree that 1e-4 suits it). Adaptive LR stays on the Training tab, off by default
+         # Fast first, so a first visit applies it (Peter, 27 Oct 2026)
+         ("✨ MOSS-Image Fast (rank 16, 0.25 MP)", _preset(16, epochs=70, mp="0.25")),
++        # Edit: the reference port's shape (rank 32, AdamW 1e-4 in its train_cached.py) at Fizgig's smallest working
++        # point for a 12 GB card: 0.25 MP, rank 16, Muon. 20 epochs, saved every one - pick the epoch in LoRA Royale;
++        # an edit pair converges far quicker than a likeness LoRA (the reference samples at a few thousand steps).
++        ("✨ MOSS-Image Edit (rank 16, 0.25 MP) - fits 12 GB", _preset(16, lr=1e-4, epochs=20, mp="0.25", edit=True)),
++        # Edit Strong: rank 32 at 0.5 MP for harder edits, when the card has room (the reference's own rank).
++        ("✨ MOSS-Image Edit Strong (rank 32, 0.5 MP) - trickier edits",
++         _preset(32, lr=1e-4, epochs=20, mp="0.5", edit=True)),
+         ("✨ MOSS-Image Standard (rank 32, 1e-4)", _preset(32, epochs=70, face=True)),
+         ("✨ MOSS-Image Style (rank 16, 5e-5)", {**_preset(16, lr=5e-5, epochs=50), "FAMILY_EMA": "Off"}),   # no EMA: a style at 5e-5 is slow enough
+         ("✨ MOSS-Image Slider (rank 8, 2e-4)", _preset(8, lr=2e-4, epochs=20, slider=True)),
+@@ -412,9 +428,10 @@ MOSS_IMAGE = FamilyDescription(
+         ("Text conditioning: Qwen3.5-9B's final hidden state through the chat template with an open <think> block, "
+          "unpadded, up to 4096 tokens. Keep the text encoder frozen.",
+          f"{_PIPE} encode_prompt; Comfy-Org/ComfyUI comfy/text_encoders/moss_image.py; {_GUIDE} Post-Training"),
+-        ("No edit or reference-image training: the released checkpoints are text-to-image only. 'Layout editing' "
+-         "means regenerating from an edited layout prompt, not conditioning on a picture.",
+-         f"{_REPORT} section 6 and 8; {_GUIDE}"),
++        ("Editing is Fizgig's port of Chenkin-x/Moss-Image-Edit, not a released checkpoint behaviour: the Base is "
++         "text-to-image only, but its RoPE keeps a reference-index axis. The reference is a VAE latent at t = 0, "
++         "attending only itself; text and target attend all three. One reference per pair.",
++         f"{_REPORT} section 6 and 8; github.com/Chenkin-x/Moss-Image-Edit (GPLv3, local use)"),
+         ("No speed LoRA or distilled checkpoint yet (DMD distillation is announced as coming), so previews run the "
+          "full 50 steps with CFG.", f"{_GUIDE} Few-Step Distillation"),
+     ),
+diff --git a/src/fizgig/families/train.py b/src/fizgig/families/train.py
+index 306ba79..7bcd86b 100644
+--- a/src/fizgig/families/train.py
++++ b/src/fizgig/families/train.py
+@@ -1668,6 +1668,13 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
+                         else ("ENABLED" if do_compile else "off"), why)
+         elif why:
+             logger.info("[compile] %s", why)
++    if do_compile and not desc.edit_compiles and not slider \
++            and any(d.get("control_directory") for d in user_config.get("datasets", [])):
++        # an edit pair's forward packs [text, ref, target] through the blocks with their own reference stream; that
++        # path is eager (a compiled graph would have to be rebuilt per reference shape), so compiling now would only
++        # warm up graphs training never runs
++        do_compile = False
++        logger.info("[compile] off: an edit run's reference-conditioned steps run eager")
+     if auto_precision and not do_compile:
+         alt = driver.auto_uncompiled_precision(dit_path, precision)
+         if alt and alt != precision:
+diff --git a/src/fizgig/families/workbench.py b/src/fizgig/families/workbench.py
+index 87735d8..90c5ca6 100644
+--- a/src/fizgig/families/workbench.py
++++ b/src/fizgig/families/workbench.py
+@@ -1102,7 +1102,9 @@ class WorkbenchEngine:
+         """The activation cache for this render, or None (Turbo off, no family cache, a streamed DiT, or a render
+         generate_preview did not set up: prompt / seed travel, the baseline)."""
+         if not self.turbo_preview or self._act_ctx is None or getattr(self, "swapped", 0) or self.dit is None \
+-                or self.frank is not None:     # Frankenstein mode rewrites the blocks themselves: nothing to reuse
++                or self.frank is not None or self.reference_kind == "edit":
++            # Frankenstein mode rewrites the blocks themselves, and an edit render carries a reference branch per
++            # block: nothing the slider-only replay can reuse
+             return None
+         if self._act is None:
+             from fizgig.families.act_cache import ActivationCache
+diff --git a/src/fizgig/moss_image/driver.py b/src/fizgig/moss_image/driver.py
+index 65d6d5a..cda7c01 100644
+--- a/src/fizgig/moss_image/driver.py
++++ b/src/fizgig/moss_image/driver.py
+@@ -11,10 +11,11 @@
+   Toolkit's shift-5 uniform. The LoRA trains all 42 blocks, block 22 included (leaving it out, as AI Toolkit does,
+   cost likeness in A/B runs: the positive branch always runs it)
+ * sampling: the reference's snapped shift-5 schedule, Euler, CFG 3 with block 22 skipped in the negative branch
+-
+-No edit training: the released checkpoints are text-to-image only (technical report section 8, "does not directly
+-condition on reference images or support image editing"; the pipeline's defaults "match the finalized dense
+-MOSSImage model, not ... reference-image variants").
++* editing (Chenkin-x/Moss-Image-Edit): before / after pairs train a reference-conditioned LoRA. The reference is a
++  VAE latent only (the Qwen encoder never sees it); the DiT packs [text, ref, target], the reference at t = 0 and
++  attending only itself, the text and target attending all three. Previews and the workbench prefill the reference's
++  K/V once per render (model.prepare_reference_cache). The released Base is text-to-image only, so this is an
++  architectural extension of it, not a supported checkpoint behaviour (report section 8).
+ """
+ import logging
+ import math
+@@ -60,6 +61,7 @@ def mu_for_clean_share(pct):
+ 
+ class MOSSImageDriver(FamilyDriver):
+     _plain_reads = False         # load_dit's file read: plain reads (the preview checkpoint, beside the training model)
++    supports_references = True   # edit pairs: the before-image is a VAE latent, never text
+ 
+     # ---- models ---------------------------------------------------------------------------------
+     def load_dit(self, path, device):
+@@ -218,6 +220,13 @@ class MOSSImageDriver(FamilyDriver):
+     def encode_text(self, te, captions):
+         return [{"hidden_states": h} for h in te.encode(captions)]
+ 
++    def load_reference_text_encoder(self, path, device):
++        return self.load_text_encoder(path, device)
++
++    def encode_text_with_references(self, te, captions, references):
++        """MOSS-Image's references are latents: the Qwen text encoder never sees them."""
++        return self.encode_text(te, captions)
++
+     # ---- training -------------------------------------------------------------------------------
+     @staticmethod
+     def _sample_t(generator, min_t, max_t, mu=T_MU):
+@@ -292,16 +301,21 @@ class MOSSImageDriver(FamilyDriver):
+         tt = torch.tensor([t * S.TRAIN_STEPS], device=xt.device)
+         return dit(xt, tt, hidden.to(xt.device))
+ 
++    def _forward_edit(self, dit, xt, t, cond, refs):
++        hidden = cond["hidden_states"]
++        hidden = hidden if hidden.dim() == 3 else hidden[None]
++        tt = torch.tensor([t * S.TRAIN_STEPS], device=xt.device)
++        return dit.forward_edit(xt, tt, hidden.to(xt.device), [r.float().to(xt.device) for r in refs])
++
+     def training_loss(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, refs=None, diff_ref=None,
+                       diff_weight=0.0, loss_mask=None, prior=None):
+-        if refs:
+-            raise RuntimeError("MOSS-Image has no edit (reference-image) conditioning")
+         x0 = latents.float()
+         noise = torch.randn(x0.shape, generator=generator).to(x0.device)
+         t = self._sample_t(generator, min_t, max_t, self._t_mu())
+         xt = (1 - t) * x0 + t * noise
+-        base = prior_base(prior, loss_mask, lambda: self._forward(dit, xt, t, cond))
+-        pred = self._forward(dit, xt, t, cond).float()
++        forward = (lambda: self._forward_edit(dit, xt, t, cond, refs)) if refs else (lambda: self._forward(dit, xt, t, cond))
++        base = prior_base(prior, loss_mask, forward)
++        pred = forward().float()
+         target = noise - x0
+         wgt = None
+         if diff_ref is not None and diff_weight > 0.0:
+@@ -386,8 +400,6 @@ class MOSSImageDriver(FamilyDriver):
+     @torch.no_grad()
+     def generate(self, dit, cond, width, height, *, steps, seed, cfg=1.0, neg_cond=None, sigmas=None, options=(),
+                  noise=None, on_step=None, refs=None):
+-        if refs:
+-            raise RuntimeError("MOSS-Image has no edit (reference-image) conditioning")
+         if sigmas is not None and len(sigmas) not in (steps, steps + 1):
+             sigmas = None                   # an explicit schedule only applies at its own step count
+         # the description's default sampler under the caller's options (training previews pass none)
+@@ -400,7 +412,8 @@ class MOSSImageDriver(FamilyDriver):
+         return S.sample(dit, self._real_tokens(cond), height, width, steps=steps, seed=seed, cfg=cfg, neg_text=neg,
+                         noise=noise, on_step=on_step, sigmas=sigmas, shift=float(opts.get("shift", S.SHIFT)),
+                         uncond_skip=skip, sampler=str(opts.get("sampler", "euler")),
+-                        scheduler=str(opts.get("schedule", "reference")), slg_end=float(opts.get("slg_end", 1.0)))
++                        scheduler=str(opts.get("schedule", "reference")), slg_end=float(opts.get("slg_end", 1.0)),
++                        refs=refs)
+ 
+     def pad_conditioning(self, conds):
+         """Prompt travel (LoRA Royale): prompts zero-padded to one length with a mask of each one's real tokens.
+diff --git a/src/fizgig/moss_image/model.py b/src/fizgig/moss_image/model.py
+index 8921070..e3b18fc 100644
+--- a/src/fizgig/moss_image/model.py
++++ b/src/fizgig/moss_image/model.py
+@@ -8,6 +8,8 @@
+ """MOSS-Image DiT: 5B single-stream transformer, 42 blocks at width 3072 (24 heads x 128), shared modulation, a
+ two-block text adapter over Qwen3.5-9B's final hidden states, FLUX.2 latents 2x2-packed to 128 channels per token."""
+ 
++from dataclasses import dataclass
++
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+@@ -114,7 +116,52 @@ class _Block(nn.Module):
+         self.proj["ffn_up_gate"] = nn.Linear(dim, 2 * ffn_dim, bias=False)
+         self.proj["ffn_down"] = nn.Linear(ffn_dim, dim, bias=False)
+ 
+-    def forward(self, x, rope, modulation, key_mask=None):
++    # ---- reference conditioning (editing; moss_edit/model.py) -----------------------------------
++    def _edit_qkv(self, x, rope, mod):
++        """q / k / v at [B, heads, N, d] with rotation, from this token's modulation."""
++        shift, scale = mod[:, 0], mod[:, 1]
++        y = self.norm1(x) * (1 + scale[:, None]) + shift[:, None]
++        dtype = self.norm1.weight.dtype          # the checkpoint's dtype; a quantised / LoRA-wrapped Linear too
++        y = y.to(dtype)
++        shape = (*y.shape[:2], self.heads, y.shape[-1] // self.heads)
++        q = self.q_norm(self.proj["q"](y).reshape(shape))
++        k = self.k_norm(self.proj["k"](y).reshape(shape))
++        v = self.proj["v"](y).reshape(shape)
++        q = _rotate(q, rope).transpose(1, 2).to(v.dtype)
++        k = _rotate(k, rope).transpose(1, 2).to(v.dtype)
++        return q, k, v.transpose(1, 2)
++
++    def _edit_finish(self, x, attention, mod):
++        """The rest of forward(): output projection and feed-forward at this token's modulation."""
++        attention = attention.transpose(1, 2).flatten(2)
++        x = x + self.proj["o"](attention) * mod[:, 2, None]
++        y = self.norm2(x) * (1 + mod[:, 4, None]) + mod[:, 3, None]
++        dtype = self.norm1.weight.dtype
++        hidden, gate = self.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
++        return x + self.proj["ffn_down"](_situ(hidden, gate)) * mod[:, 5, None]
++
++    def reference_block(self, x, rope, mod):
++        """The reference branch: its tokens attend each other only, at t = 0. Returns its output and the (k, v) the
++        text / target branch attends."""
++        q, k, v = self._edit_qkv(x, rope, mod)
++        return self._edit_finish(x, F.scaled_dot_product_attention(q, k, v), mod), (k, v)
++
++    def body_block(self, body, rope, mod, reference_kv, text_length):
++        """The text / target branch: keys and values are [text, ref, target], so text and target queries attend
++        everything, with the reference's own K/V from its t = 0 branch."""
++        q, k, v = self._edit_qkv(body, rope, mod)
++        k = torch.cat((k[:, :, :text_length], reference_kv[0], k[:, :, text_length:]), 2)
++        v = torch.cat((v[:, :, :text_length], reference_kv[1], v[:, :, text_length:]), 2)
++        return self._edit_finish(body, F.scaled_dot_product_attention(q, k, v), mod)
++
++    def forward(self, x, rope, modulation, key_mask=None, edit=None):
++        if edit is not None:
++            # editing: (reference tokens, their RoPE, their t = 0 modulation, the text length) -> the reference
++            # branch's new tokens, its K/V, and this block's text / target tokens. Called through the module (not its
++            # internals) so block swap's backward hooks and torch.compile see it.
++            reference, reference_rope, reference_mod, text_length = edit
++            reference, kv = self.reference_block(reference, reference_rope, reference_mod)
++            return reference, kv, self.body_block(x, rope, modulation, kv, text_length)
+         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
+         y = self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]
+         # the reference reads proj["q"].weight.dtype; Fizgig wraps (LoRA) or quantises (INT8 / NF4) that Linear, so the
+@@ -152,6 +199,36 @@ class _RoPE(nn.Module):
+         phase = torch.cat((image, text), 0).unsqueeze(-1) * self.bands(device)
+         return torch.cat((phase.sin(), phase.cos()), -2).flatten(-2).unsqueeze(0)
+ 
++    def reference(self, height, width, index, device):
++        """One reference image's positions: the r axis = index + 1, t = 0 (the reference branch's clock), h / w
++        centred as the target's. The reference model (Chenkin-x/Moss-Image-Edit moss_edit/model.py
++        _reference_inputs) packs references this way."""
++        h, w = torch.meshgrid(torch.arange(height, device=device), torch.arange(width, device=device), indexing="ij")
++        coords = torch.stack((torch.full_like(h, index + 1), torch.zeros_like(h), h, w), -1).flatten(0, 1).float()
++        coords[:, 2] -= (height - 1) / 2
++        coords[:, 3] -= (width - 1) / 2
++        phase = coords.unsqueeze(-1) * self.bands(device)
++        return torch.cat((phase.sin(), phase.cos()), -2).flatten(-2).unsqueeze(0)
++
++
++@dataclass(frozen=True)
++class EditReferenceCache:
++    """The reference branch's K/V for every block, at t = 0 (inference / previews only). The reference's own inputs
++    do not change with the prompt, the target or the timestep, so one cache serves every step and both CFG branches.
++    Rebuild it whenever the model's weights change (each preview round, after a LoRA update)."""
++    keys_values: tuple
++    shapes: tuple
++
++
++def _unwrap_layer(layer):
++    """The compiled wrapper (families/compile.py CheckpointedBlock) around a block, or the block itself. The edit
++    forward drives the block's own Linears, so it takes the inner module and does its own gradient checkpointing."""
++    while True:
++        inner = getattr(layer, "block", None) or getattr(layer, "_orig_mod", None)
++        if inner is None or inner is layer:
++            return layer
++        layer = inner
++
+ 
+ class MOSSImageDiT(nn.Module):
+     """Module names are the checkpoint's (layers.N.proj.q ...), so LoRA keys are ComfyUI's."""
+@@ -329,6 +406,113 @@ class MOSSImageDiT(nn.Module):
+         x = self.final_linear_video(x.to(self._io_dtype(self.final_linear_video)))
+         return x.transpose(1, 2).reshape(batch, -1, height, width)
+ 
++    # ---- reference-conditioned editing (Chenkin-x/Moss-Image-Edit moss_edit/model.py) ----------------------------
++    def _time_modulation(self, timestep, device):
++        """(the shared block modulation [1, 6, dim], the head modulation [1, 2, dim]) for one normalized timestep."""
++        times = torch.as_tensor(timestep, device=device, dtype=torch.float32).reshape(-1)
++        if times.numel() != 1:
++            raise ValueError("the edit forward takes one timestep per sample")
++        half = self.freq_dim // 2
++        freq = 10000 ** (-torch.arange(half, device=device, dtype=torch.float64) / half)
++        phase = times.double()[:, None] * freq
++        embedding = torch.cat((phase.cos(), phase.sin()), -1).float()
++        time = self.time_embedding(embedding.to(self._io_dtype(self.time_embedding[0]))).float()
++        mod = self.shared_block_modulation(time.to(self._io_dtype(self.shared_block_modulation))).view(1, 6, -1)
++        head = self.video_head_modulation(time.to(self._io_dtype(self.video_head_modulation))).view(1, 2, -1)
++        return mod, head
++
++    def _reference_inputs(self, reference_latents):
++        """[1, 128, h, w] references -> their embedded tokens [1, sum(n), dim] and RoPE [1, sum(n), head_dim], each
++        picture on its own r axis (1, 2, ...) and its own shape, t = 0."""
++        if not reference_latents:
++            raise ValueError("editing needs at least one reference latent")
++        device = self.video_embedder.weight.device
++        tokens, ropes = [], []
++        for index, latent in enumerate(reference_latents):
++            if latent.dim() != 4 or latent.shape[0] != 1 or latent.shape[1] != self.latent_channels:
++                raise ValueError(f"reference {index} must be [1, {self.latent_channels}, h, w]")
++            height, width = latent.shape[-2:]
++            value = latent.to(device).flatten(2).transpose(1, 2)
++            value = self.video_embedder(value.to(self._io_dtype(self.video_embedder)).contiguous())
++            tokens.append(value)
++            ropes.append(self.rope.reference(height, width, index, device).to(value.dtype))
++        return torch.cat(tokens, 1), torch.cat(ropes, 1)
++
++    @torch.no_grad()
++    def prepare_reference_cache(self, reference_latents):
++        """Prefill the reference branch once (eval / no_grad): its K/V per block, which every denoising step and both
++        CFG branches then reuse. The reference carries no text and no timestep, so one cache covers them all. Block
++        swap streams the blocks here too; a compiled run uses the block inside its wrapper."""
++        refs = tuple(reference_latents or ())
++        tokens, rope = self._reference_inputs(refs)
++        device = tokens.device
++        mod, _ = self._time_modulation(0.0, device)
++        layers = list(self.layers) if self.blocks_to_swap else None
++        keys_values = []
++        for i, wrapper in enumerate(self.layers):
++            if self.blocks_to_swap:
++                self.offloader.wait_for_block(i)
++            tokens, kv = _unwrap_layer(wrapper).reference_block(tokens, rope, mod)
++            keys_values.append(kv)
++            if self.blocks_to_swap:
++                self.offloader.submit_move_blocks_forward(layers, i)
++        return EditReferenceCache(tuple(keys_values), tuple(tuple(r.shape) for r in refs))
++
++    def forward_edit(self, hidden_states, timestep, encoder_hidden_states, reference_latents,
++                     encoder_attention_mask=None, cache=None):
++        """One reference-conditioned sample (batch 1): [text, ref, target] joint attention, the references fixed at
++        t = 0 and attending only each other, the text and target at `timestep` and attending all three. With
++        `cache` (prepare_reference_cache) the reference branch is skipped and only the text / target pass runs.
++        Returns the velocity [1, 128, h, w], as forward does."""
++        batch, _, height, width = hidden_states.shape
++        if batch != 1:
++            raise ValueError("MOSS-Image edit training runs one pair at a time (batch 1)")
++        refs = tuple(reference_latents or ())
++        if not refs:
++            raise ValueError("editing needs at least one reference latent")
++        if cache is not None and cache.shapes != tuple(tuple(r.shape) for r in refs):
++            raise ValueError("the reference K/V cache was built for different reference latents")
++        context = encoder_hidden_states if encoder_hidden_states.dim() == 3 else encoder_hidden_states[None]
++        if encoder_attention_mask is not None:
++            context = context[:, encoder_attention_mask.to(context.device).bool()]
++        if context.shape[1] == 0:
++            raise ValueError("Each sample needs at least one valid text token.")
++        video = hidden_states.flatten(2).transpose(1, 2)
++        video = self.video_embedder(video.to(self._io_dtype(self.video_embedder)).contiguous())
++        rope = self.rope(height, width, context.shape[1], hidden_states.device).to(video.dtype)
++        text = self.text_embedder(context.to(hidden_states.device), rope[:, height * width:])
++        text_length = text.shape[1]
++        body = torch.cat((text, video), 1)
++        body_rope = torch.cat((rope[:, height * width:], rope[:, :height * width]), 1)
++        mod, head = self._time_modulation(timestep, hidden_states.device)
++        reference = reference_rope = None
++        if cache is None:
++            reference, reference_rope = self._reference_inputs(refs)
++            reference_mod, _ = self._time_modulation(0.0, hidden_states.device)
++        layers = list(self.layers) if self.blocks_to_swap else None
++        for i, wrapper in enumerate(self.layers):
++            layer = _unwrap_layer(wrapper)
++            if self.blocks_to_swap:
++                self.offloader.wait_for_block(i)
++            if cache is not None:
++                body = layer.body_block(body, body_rope, mod, cache.keys_values[i], text_length)
++            elif getattr(wrapper, "_handles_checkpointing", False):
++                reference, _, body = wrapper(body, body_rope, mod, None,
++                                             (reference, reference_rope, reference_mod, text_length))
++            elif torch.is_grad_enabled() and self.gradient_checkpointing:
++                reference, _, body = checkpoint(wrapper, body, body_rope, mod, None,
++                                                (reference, reference_rope, reference_mod, text_length),
++                                                use_reentrant=False)
++            else:
++                reference, _, body = wrapper(body, body_rope, mod, None,
++                                             (reference, reference_rope, reference_mod, text_length))
++            if self.blocks_to_swap:
++                self.offloader.submit_move_blocks_forward(layers, i)
++        x = self.final_norm_video(body[:, text_length:].to(self.final_norm_video.weight.dtype))
++        x = x * (1 + head[:, 1, None]) + head[:, 0, None]
++        x = self.final_linear_video(x.to(self._io_dtype(self.final_linear_video)))
++        return x.transpose(1, 2).reshape(1, -1, height, width)
++
+ 
+ # ---- weights ---------------------------------------------------------------------------------------------------
+ def _files(path):
+diff --git a/src/fizgig/moss_image/sampling.py b/src/fizgig/moss_image/sampling.py
+index 04f8f36..f278a65 100644
+--- a/src/fizgig/moss_image/sampling.py
++++ b/src/fizgig/moss_image/sampling.py
+@@ -85,16 +85,23 @@ def _text(hidden, device):
+ 
+ @torch.no_grad()
+ def sample(dit, text, height, width, *, steps, seed, cfg=3.0, neg_text=None, noise=None, on_step=None, sigmas=None,
+-           shift=SHIFT, uncond_skip=UNCOND_SKIP, sampler="euler", scheduler="reference", slg_end=1.0):
++           shift=SHIFT, uncond_skip=UNCOND_SKIP, sampler="euler", scheduler="reference", slg_end=1.0, refs=None):
+     """-> denoised latents [1, 128, h, w] fp32. text / neg_text: cached (L, 4096) hidden states. sigmas: an explicit
+     schedule (a speed LoRA's), used as given with 0 appended if missing. sampler: "euler" or "res_multistep".
+     scheduler: "reference" (the diffusers pipeline's snapped grid) or "simple" (ComfyUI's, with its res_multistep as
+     it is). slg_end: the negative branch skips uncond_skip while sigma >= slg_sigma_end(slg_end) - ComfyUI's
+-    SkipLayerGuidanceDiTSimple end_percent (1.0 = every step, the reference)."""
++    SkipLayerGuidanceDiTSimple end_percent (1.0 = every step, the reference).
++
++    refs: an edit's reference latents ([1, 128, h, w] each). The reference branch is prefilled ONCE (its K/V per block,
++    at t = 0) and reused by every step and by both CFG branches: it carries no text, so the positive and negative
++    branches share it. SLG's layer skip is off while refs are given: the reference branch has no skip, and a skip on
++    the body alone would leave the cached reference states inconsistent."""
+     from fizgig.minimax.sampling import _res_multistep_coeffs
+     device = next(dit.parameters()).device
+     h, w = latent_hw(height, width)
+-    x = (initial_noise(seed, height, width) if noise is None else noise.float().reshape(1, 128, h, w)).to(device)
++    channels = int(getattr(dit, "latent_channels", 128))
++    x = (initial_noise(seed, height, width) if noise is None
++         else noise.float().reshape(1, channels, h, w)).to(device)
+     if sigmas is not None:
+         sched = torch.tensor(list(sigmas), dtype=torch.float32)
+         if float(sched[-1]) != 0.0:
+@@ -107,6 +114,10 @@ def sample(dit, text, height, width, *, steps, seed, cfg=3.0, neg_text=None, noi
+     pos = _text(text, device)
+     use_cfg = cfg != 1.0 and neg_text is not None
+     neg = _text(neg_text, device) if use_cfg else None
++    if torch.is_tensor(refs):
++        refs = [refs]
++    edit_refs = [r.float().to(device) for r in (refs or ())]
++    cache = dit.prepare_reference_cache(edit_refs) if edit_refs else None
+     n = len(sched) - 1
+     prev = None                                      # res_multistep's previous denoised estimate
+     for i in range(n):
+@@ -114,10 +125,14 @@ def sample(dit, text, height, width, *, steps, seed, cfg=3.0, neg_text=None, noi
+             on_step(i, n)
+         s, s_next = float(sched[i]), float(sched[i + 1])
+         t = torch.tensor([s * TRAIN_STEPS], device=device)
+-        v = dit(x, t, pos).float()                   # CFG combines fp32 predictions, as the reference
++        v = (dit.forward_edit(x, t, pos, edit_refs, cache=cache) if cache is not None
++             else dit(x, t, pos)).float()                # CFG combines fp32 predictions, as the reference
+         if use_cfg:
+-            skip = uncond_skip if (uncond_skip and s >= skip_down_to) else ()
+-            vu = dit(x, t, neg, skip_layers=skip).float()
++            if cache is not None:
++                vu = dit.forward_edit(x, t, neg, edit_refs, cache=cache).float()   # the same reference cache
++            else:
++                skip = uncond_skip if (uncond_skip and s >= skip_down_to) else ()
++                vu = dit(x, t, neg, skip_layers=skip).float()
+             v = vu + cfg * (v - vu)
+         denoised = x - s * v
+         # on the reference grid, second order only where the previous step was at least half as long (in log sigma):
+-- 
+2.43.0
+

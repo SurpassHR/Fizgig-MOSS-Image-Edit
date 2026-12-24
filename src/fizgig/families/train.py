@@ -39,6 +39,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from fizgig.dataset.config import (BlueprintGenerator, ConfigSanitizer,  # noqa: E402
                                    generate_dataset_group_by_blueprint, load_user_config)
 from fizgig.families import quant  # noqa: E402
+from fizgig.families.sample_refs import (legacy_reference, normalize_pairing, pair_references,  # noqa: E402
+                                         preview_filename, reference_index, resolve_preview_size)
 from fizgig.families.driver import release_memory  # noqa: E402
 from fizgig.families.lora import FamilyLoRA  # noqa: E402
 from fizgig.families.registry import get as get_family  # noqa: E402
@@ -800,7 +802,7 @@ def _dop_ft_loss(driver, dit, rows, cond, device):
 
 def _render_previews(driver, dit, net, vae, encoded, out_dir, epoch, *, output_name, steps, cfg, neg, width,
                      height, seed, ema=None, speed=None, lowmem=False, swapped=False, refs=None, slider=False,
-                     strengths=(), look=False):
+                     strengths=(), look=False, ref_indices=None, sizes=None, neg_per_prompt=None):
     """Previews on the RESIDENT training model: training adapter OFF (the deployment setup), the family's speed
     LoRA ON if one is loaded (it lives on CPU between previews). On small cards the DiT parks on CPU for the
     decode. File names match the other trainers so the GUI gallery reads them:
@@ -838,7 +840,13 @@ def _render_previews(driver, dit, net, vae, encoded, out_dir, epoch, *, output_n
         if swapped:
             done.add("swap")
             driver.block_swap_mode(dit, inference=True)
-        ref_kw = {"refs": [r.to(device) for r in refs]} if refs else {}
+        def _ref_kw(index):
+            if not refs:
+                return {}
+            if torch.is_tensor(refs[0]):        # legacy --sample_reference: every preview sees all pictures
+                return {"refs": [r.to(device) for r in refs]}
+            item = refs[index] if index < len(refs) else refs[0]
+            return {"refs": [r.to(device) for r in item]}
         lats = []
         extra = () if slider else tuple(strengths or ())
         mults = SLIDER_PREVIEW_MULTIPLIERS if slider else (None,) + extra
@@ -855,18 +863,21 @@ def _render_previews(driver, dit, net, vae, encoded, out_dir, epoch, *, output_n
             _i8.__enter__()
             done.add("i8a")
         for i, cond in enumerate(encoded):
+            ref_kw = _ref_kw(i)
+            w_i, h_i = resolve_preview_size(sizes, i, width, height)
+            neg_i = neg_per_prompt[i] if neg_per_prompt and i < len(neg_per_prompt) else neg
             for m in mults:
                 if m is not None or extra:
                     net.set_trainable_multiplier(1.0 if m is None else m)
                 if speed is not None:
                     # the speed LoRA's own CFG, unless the Samples tab asks for more (then the negative applies too)
                     _cfg = cfg if cfg and cfg > 1.0 else speed.cfg
-                    lats.append(driver.generate(dit, cond, width, height, steps=steps, seed=seed_at(seed, i), cfg=_cfg,
-                                                neg_cond=neg if _cfg > 1.0 else None,
+                    lats.append(driver.generate(dit, cond, w_i, h_i, steps=steps, seed=seed_at(seed, i), cfg=_cfg,
+                                                neg_cond=neg_i if _cfg > 1.0 else None,
                                                 sigmas=speed.sigmas, options=speed.options, **ref_kw))
                 else:
-                    lats.append(driver.generate(dit, cond, width, height, steps=steps, seed=seed_at(seed, i), cfg=cfg,
-                                                neg_cond=neg, **ref_kw))
+                    lats.append(driver.generate(dit, cond, w_i, h_i, steps=steps, seed=seed_at(seed, i), cfg=cfg,
+                                                neg_cond=neg_i, **ref_kw))
         tok = driver.park_for(dit, device, None, "decode")   # None = the shared rule below
         if tok is not None:
             done.add("decode_park")
@@ -879,16 +890,20 @@ def _render_previews(driver, dit, net, vae, encoded, out_dir, epoch, *, output_n
             _preview_vram("DiT parked for the decode")
         per = len(mults)
         for i in range(len(lats) // per):
-            p = os.path.join(out_dir, f"{output_name}_e{epoch:06d}_{i:02d}_{ts}_{seed_at(seed, i)}.png")
+            w_i, h_i = resolve_preview_size(sizes, i, width, height)
+            ref_index = ref_indices[i] if ref_indices and i < len(ref_indices) else 0
+            p = os.path.join(out_dir, preview_filename(output_name, epoch, i, seed_at(seed, i), ts, ref_index))
             if slider:
-                frames = [driver.decode(vae, lat, width, height) for lat in lats[i * per:(i + 1) * per]]
+                frames = [driver.decode(vae, lat, w_i, h_i) for lat in lats[i * per:(i + 1) * per]]
                 strip = driver.slider_preview(frames, SLIDER_PREVIEW_MULTIPLIERS)
                 paths += driver.save_preview(_slider_strip(frames, SLIDER_PREVIEW_MULTIPLIERS) if strip is None
                                              else strip, p)
                 continue
             for m, lat in zip(mults, lats[i * per:(i + 1) * per]):      # decoded one at a time: a song is big
-                q = p if m is None else f"{p[:-4]}_s{int(round(m * 100)):03d}.png"
-                paths += driver.save_preview(driver.decode(vae, lat, width, height), q)
+                q = (p if m is None else
+                     os.path.join(out_dir, preview_filename(output_name, epoch, i, seed_at(seed, i), ts, ref_index,
+                                                            strength=m)))
+                paths += driver.save_preview(driver.decode(vae, lat, w_i, h_i), q)
     finally:
         if "eager" in done:
             _eager.__exit__(None, None, None)
@@ -1206,6 +1221,7 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                  sample_every_n_epochs_after=0, sample_width=None,
                  sample_height=None, sample_steps=None, sample_cfg_scale=None, sample_negative=None,
                  sample_at_first=False, sample_seed=42, sample_prompt_seeds=None, sample_reference=None, sample_image=None, sample_keyframes=None, sample_ref_images=None,
+                 sample_reference_dir=None, sample_pairing="first_only", sample_max_outputs=0,
                  sample_strengths=(), slider_pairs=False, slider_diff_weight=1.0, slider_prompts=None, slider_guidance=3.0,
                  slider_anchors=(), slider_anchor_weight=1.0,
                  train_blocks=None,
@@ -1755,6 +1771,13 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                         else ("ENABLED" if do_compile else "off"), why)
         elif why:
             logger.info("[compile] %s", why)
+    if do_compile and not desc.edit_compiles and not slider \
+            and any(d.get("control_directory") for d in user_config.get("datasets", [])):
+        # an edit pair's forward packs [text, ref, target] through the blocks with their own reference stream; that
+        # path is eager (a compiled graph would have to be rebuilt per reference shape), so compiling now would only
+        # warm up graphs training never runs
+        do_compile = False
+        logger.info("[compile] off: an edit run's reference-conditioned steps run eager")
     if auto_precision and not do_compile:
         alt = driver.auto_uncompiled_precision(dit_path, precision)
         if alt and alt != precision:
@@ -1791,6 +1814,10 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
 
     # ---- previews: encode prompts once, keep the VAE ---------------------------------------------
     encoded = neg = vae = ref_imgs = ref_latents = ref_pictures = None
+    ref_indices = None
+    ref_sizes = None
+    neg_per_prompt = None
+    legacy_sample_reference = False
     slider_enc = slider_neg = None
     anchor_enc = []
     if slider_prompts:
@@ -1902,20 +1929,66 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
         return dc
     dop_ft = None                  # a fine-tune's saved targets (made at the first window)
     dop_ft_file = os.path.join(output_dir, f"{output_name}_dop_targets.pt")
+    if sample_reference_dir:
+        try:
+            names = sorted(os.listdir(sample_reference_dir))
+            sample_reference = [
+                os.path.join(sample_reference_dir, name) for name in names
+                if os.path.splitext(name)[1].lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".avif"}
+            ]
+        except OSError as exc:
+            logger.warning(f"[sample] cannot read --sample_reference_dir {sample_reference_dir}: {exc}")
     if sample_reference and not driver.supports_references:
         logger.warning(f"[sample] {desc.display_name} has no edit previews - ignoring --sample_reference")
         sample_reference = None
     if sample_prompts and sample_every_n_epochs and te_path and vae_path:
         logger.info("[sample] encoding %d preview prompt(s) with %s", len(sample_prompts), desc.text_encoder_label)
         if sample_reference:
-            ref_imgs, (sample_width, sample_height) = _load_references(sample_reference, sample_width, sample_height,
-                                                                    desc.rgba)
-            logger.info(f"[sample] edit previews from {len(ref_imgs)} reference image(s) at "
-                        f"{sample_width}x{sample_height}")
-            te = driver.load_reference_text_encoder(te_path, device)
-            encoded = driver.encode_text_with_references(te, sample_prompts, [ref_imgs] * len(sample_prompts))
-            if sample_cfg_scale > 1.0 or not desc.samples_cfg_free:
-                neg = driver.encode_text_with_references(te, [sample_negative or ""], [ref_imgs])[0]
+            ref_paths = ([str(sample_reference)] if isinstance(sample_reference, str)
+                         else [str(path) for path in sample_reference])
+            pairing = normalize_pairing(sample_pairing)
+            prompts = [str(prompt) for prompt in sample_prompts]
+            # No --sample_reference_dir and the default pairing: keep the old
+            # --sample_reference contract (every prompt edits the first picture,
+            # any extra pictures ride along with it).
+            legacy_sample_reference = legacy_reference(ref_paths, pairing, bool(sample_reference_dir))
+            if legacy_sample_reference:
+                ref_imgs, (sample_width, sample_height) = _load_references(
+                    ref_paths, sample_width, sample_height, desc.rgba)
+                logger.info(f"[sample] edit previews from {len(ref_imgs)} reference image(s) at "
+                            f"{sample_width}x{sample_height}")
+                te = driver.load_reference_text_encoder(te_path, device)
+                encoded = driver.encode_text_with_references(te, sample_prompts, [ref_imgs] * len(sample_prompts))
+                if sample_cfg_scale > 1.0 or not desc.samples_cfg_free:
+                    neg = driver.encode_text_with_references(te, [sample_negative or ""], [ref_imgs])[0]
+            else:
+                pairs, produced = pair_references(ref_paths, prompts, pairing, sample_max_outputs)
+                if produced > len(pairs):
+                    logger.warning(f"[sample] pairing produced {produced} previews; truncating to {len(pairs)}")
+                ref_imgs_all, (sample_width, sample_height) = _load_references(
+                    ref_paths, sample_width, sample_height, desc.rgba)
+                by_path = dict(zip(ref_paths, ref_imgs_all))
+                pair_imgs = [by_path.get(ref) for ref, _prompt in pairs]
+                ref_sizes = [
+                    (int(im.shape[1]), int(im.shape[0])) if im is not None else (sample_width, sample_height)
+                    for im in pair_imgs
+                ]
+                sample_prompts = [prompt for _ref, prompt in pairs]
+                ref_indices = [reference_index(ref_paths, ref) for ref, _prompt in pairs]
+                # the one reference a mid-run override uses: the first pair's,
+                # so its conditioning matches ref_latents[0] and (sample_width, sample_height).
+                ref_imgs = [pair_imgs[0]] if pair_imgs and pair_imgs[0] is not None else []
+                size_summary = ", ".join(f"{sw}x{sh}" for sw, sh in sorted(set(ref_sizes)))
+                logger.info(f"[sample] edit previews: {len(ref_paths)} reference(s), {len(sample_prompts)} prompt(s), "
+                            f"pairing={pairing} at {size_summary}")
+                te = driver.load_reference_text_encoder(te_path, device)
+                encoded = driver.encode_text_with_references(
+                    te, sample_prompts, [[im] if im is not None else [] for im in pair_imgs])
+                if sample_cfg_scale > 1.0 or not desc.samples_cfg_free:
+                    neg_per_prompt = driver.encode_text_with_references(
+                        te, [sample_negative or ""] * len(pair_imgs),
+                        [[im] if im is not None else [] for im in pair_imgs])
+                    neg = neg_per_prompt[0] if neg_per_prompt else None
         elif sample_ref_images and desc.preview_keyframes:
             # the Reference base (#376): every preview prompt sees the pictures as <Picture 1> / <Picture 2>, the same
             # resized pictures the previews carry as condition rows
@@ -1952,9 +2025,14 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
             logger.info("[sample] clip previews " + " and ".join(
                 f"{'start' if k == 'first' else 'end'} on {os.path.basename(v)}" for k, v in sample_keyframes.items()
                 if v))
-        if ref_imgs:
-            # one at a time: extra pictures have their own shapes, and a driver may stack its batch (Klein)
-            ref_latents = [driver.encode_images(vae, [im])[0][None].cpu() for im in ref_imgs]
+        if sample_reference:
+            if legacy_sample_reference:     # one list of all the pictures for every prompt
+                ref_latents = [driver.encode_images(vae, [im])[0][None].cpu() for im in ref_imgs]
+            else:
+                ref_latents = [
+                    [driver.encode_images(vae, [im])[0][None].cpu()] if im is not None else []
+                    for im in pair_imgs
+                ]
     elif sample_prompts and sample_every_n_epochs:
         logger.warning("[sample] previews need the text encoder and VAE paths - previews are off for this run")
 
@@ -2616,12 +2694,17 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                     driver.frozen_file_added(m, ckpt_previews.speed[0], strength_now, "speed")
                 if ckpt_previews.speed is not None and fl.has(SPEED):
                     fl.set_strength(SPEED, strength_now if turbo_ck else 0.0)
+                ov_multi_ref = bool(ov and ref_latents and not legacy_sample_reference)
                 return _render_previews(
                     driver, m, fl, vae, conds, sample_dir, epoch, output_name=output_name, steps=ck_steps, cfg=ck_cfg,
                     neg=neg, width=w, height=h, seed=sd,
                     # the asked CFG, not the checkpoint's own: _render_previews reads CFG 1 as "the recipe's"
                     speed=speed_desc.settings if turbo_ck else dataclasses.replace(ck, cfg=ck_cfg),
-                    swapped=bool(swp), refs=ref_latents)
+                    swapped=bool(swp),
+                    refs=(ref_latents[:1] if ov_multi_ref else ref_latents),
+                    ref_indices=(None if ov_multi_ref else ref_indices),
+                    sizes=(None if ov_multi_ref else ref_sizes),
+                    neg_per_prompt=(None if ov_multi_ref else neg_per_prompt))
             ckpt_previews.render(dit, net, evw, _ck_render)
             write_mode({"model": os.path.basename(ckpt_previews.path), "steps": ck_steps, "cfg": ck_cfg,
                         "turbo": speed_desc.name if turbo_ck else "", "strength": strength_now if turbo_ck else 0},
@@ -2702,11 +2785,17 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                 logger.warning("[sample] could not hand the previews to the helper - rendering them here",
                                exc_info=True)
                 shutil.rmtree(rd, ignore_errors=True)
+        ov_multi_ref = bool(ov and ref_latents and not legacy_sample_reference)
         local = _render_previews(driver, dit, net, vae, conds, sample_dir, epoch, output_name=output_name,
                          steps=steps_now, cfg=cfg_now, neg=neg, width=w, height=h,
                          seed=sd, ema=evw,
                          speed=speed_now, lowmem=lowmem,
-                         swapped=bool(swapped), refs=ref_latents, slider=slider,
+                         swapped=bool(swapped),
+                         refs=(ref_latents[:1] if ov_multi_ref else ref_latents),
+                         ref_indices=(None if ov_multi_ref else ref_indices),
+                         sizes=(None if ov_multi_ref else ref_sizes),
+                         neg_per_prompt=(None if ov_multi_ref else neg_per_prompt),
+                         slider=slider,
                          strengths=sample_strengths if epoch > 0 else (),   # before training the LoRA is all zero
                          look=(look_now := (_look_ready() if not ov or ov.get("look") is None   # as launched
                                             else ov["look"] != "" and _look_ready(ov["look"], ov.get("look_strength")))))
@@ -3744,6 +3833,12 @@ def setup_parser():
     p.add_argument("--preview_int8", action="store_true", help="INT8 matmuls on the preview checkpoint")
     p.add_argument("--sample_reference", nargs="+", default=None,
                    help="Edit previews: the photo every preview prompt edits, then any extra pictures it brings in")
+    p.add_argument("--sample_reference_dir", default=None,
+                   help="Edit previews: a folder of reference pictures (one preview prompt per picture by default)")
+    p.add_argument("--sample_pairing", choices=("first_only", "one_to_one", "matrix"), default="first_only",
+                   help="How --sample_reference pictures pair with --sample_prompts lines")
+    p.add_argument("--sample_max_outputs", type=int, default=0,
+                   help="Cap the number of preview pictures per round (0 = no cap)")
     p.add_argument("--sample_ref_images", nargs="+", default=None,
                    help="Reference pictures every preview sees (a family's Reference base, preview_keyframes, #376)")
     p.add_argument("--sample_first_frame", default=None,
@@ -3928,6 +4023,8 @@ def main():
         if a.sample_prompt_seeds else None,
         sample_strengths=tuple(float(x) for x in a.sample_strengths.split(",") if x.strip()),
         sample_reference=list(a.sample_reference) if a.sample_reference else None, sample_image=a.sample_image,
+        sample_reference_dir=a.sample_reference_dir, sample_pairing=a.sample_pairing,
+        sample_max_outputs=a.sample_max_outputs,
         sample_keyframes={k: v for k, v in (("first", a.sample_first_frame), ("last", a.sample_last_frame)) if v},
         sample_ref_images=list(a.sample_ref_images) if a.sample_ref_images else None,
         slider_pairs=a.slider_pairs, slider_diff_weight=a.slider_diff_weight, slider_prompts=a.slider_prompts,

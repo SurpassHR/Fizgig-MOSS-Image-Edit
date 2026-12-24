@@ -117,6 +117,7 @@ DEFAULTS = {
     "SAMPLE_ENABLED": True, "SAMPLE_PROMPT": "A high quality photo", "SAMPLE_SEED": "1234",
     "SAMPLE_EVERY_N_EPOCHS": "1", "SAMPLE_LATER": False, "SAMPLE_UNTIL_EPOCH": "10",
     "SAMPLE_EVERY_AFTER": "1", "SAMPLE_AT_FIRST": True, "SAMPLE_CHECKPOINT": True, "CACHE_SAMPLE_MODEL": "auto",
+    "SAMPLE_REFERENCE_DIR": "", "SAMPLE_PAIRING": "first_only", "SAMPLE_MAX_OUTPUTS": "12",
 }
 
 
@@ -1944,6 +1945,8 @@ def inputs(desc, values, *, models, python, repo_dir, image_folder, cache_root, 
                  "height": s("SAMPLE_HEIGHT"), "steps": s("SAMPLE_STEPS"), "cfg": s("SAMPLE_CFG_SCALE") or
                  str(desc.preview_cfg), "negative": s("SAMPLE_NEGATIVE"), "seed": s("SAMPLE_SEED"),
                  "at_first": b("SAMPLE_AT_FIRST"), "prompts": s("SAMPLE_PROMPT").splitlines(), "reference": s("SAMPLE_REFERENCE"),
+                 "reference_dir": s("SAMPLE_REFERENCE_DIR"), "pairing": s("SAMPLE_PAIRING") or "first_only",
+                 "max_outputs": s("SAMPLE_MAX_OUTPUTS") or "12",
                  "keyframes": {kf: s(f"SAMPLE_{kf.upper()}_FRAME") for kf in desc.preview_keyframes
                                if s(f"SAMPLE_{kf.upper()}_FRAME")},
                  "strengths": list(desc.preview_strengths) if desc.preview_strengths and

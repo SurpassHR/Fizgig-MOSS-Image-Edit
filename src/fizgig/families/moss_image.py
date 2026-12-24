@@ -36,7 +36,7 @@ _LORA_SHARE = "11:7:40:8:3"
 _FT_SHARE = "11:4:30:8:2"
 
 
-def _preset(rank, lr=1e-4, adaptive=None, epochs=30, mp="1.0", slider=False, ft=False, face=False):
+def _preset(rank, lr=1e-4, adaptive=None, epochs=30, mp="1.0", edit=False, slider=False, ft=False, face=False):
     # Not yet trained on MOSS-Image (the driver was built without a GPU): Flux 3's preset shape (Krea 2's values,
     # families/flux3.py), at 1 MP (the last pretraining stage's area), on Muon (Peter, 6 Nov). EMA 0.98, the
     # per-image loss watch off, saved every epoch. adaptive=(min, max) turns Adaptive LR on.
@@ -49,7 +49,7 @@ def _preset(rank, lr=1e-4, adaptive=None, epochs=30, mp="1.0", slider=False, ft=
         "DATASET_MEGAPIXELS": mp, "BLOCKS_SWAP": "Auto (detect from GPU)",
         "FAMILY_PRECISION": "Auto (fits your free VRAM)", "FAMILY_EMA": "0.98 (recommended)",
         "KREA2_LOSS_WATCH": False, "KREA2_PER_IMAGE_LR": False, "KREA2_AUTO_RECAPTION": False,
-        "KREA2_WARMUP_LOOK": False, "FAMILY_FT": ft, "FAMILY_EDIT": False, "FAMILY_SLIDER": slider,
+        "KREA2_WARMUP_LOOK": False, "FAMILY_FT": ft, "FAMILY_EDIT": edit, "FAMILY_SLIDER": slider,
         "FAMILY_FAST_ID": False, "FAMILY_SLIDER_GUIDANCE": "3",
         # the Clean-end share: Slide, 11% until epoch 7, 40% from epoch 8, then 40% with every 3rd at 11% (_LORA_SHARE);
         # every preset sets it
@@ -230,11 +230,20 @@ MOSS_IMAGE = FamilyDescription(
     finetune=True,                    # driver.ft_spec: every block's six Linears on an NF4 trunk
     ft_learning_rate=1e-5,            # FINETUNE.md's default; the report's pretraining LR was 5e-5 (Muon + AdamW)
     kind_values=(("finetune", (("MOSS_LOWNOISE_PCT", _FT_SHARE),)), ("standard", (("MOSS_LOWNOISE_PCT", _LORA_SHARE),)),
-                 ("slider", (("MOSS_LOWNOISE_PCT", _LORA_SHARE),))),
+                 ("edit", (("MOSS_LOWNOISE_PCT", _LORA_SHARE),)), ("slider", (("MOSS_LOWNOISE_PCT", _LORA_SHARE),))),
     slider_training=True,             # photo pairs (training_loss diff weighting) or prompts (noise_latents / predict)
-    # edit_training stays off: the released checkpoints don't condition on reference images (report section 8: "does
-    # not directly condition on reference images or support image editing"; pipeline docstring: defaults are "not
-    # ... reference-image variants"). The RoPE keeps a reference-index axis for a later release.
+    # Editing: the released Base is text-to-image only (report section 8), but its RoPE keeps a reference-index axis.
+    # Fizgig follows the Chenkin-x/Moss-Image-Edit port's architecture (GPLv3, read for this port; the code here is
+    # Fizgig's own): the before-image is a VAE latent, the DiT packs [text, ref, target] with the reference at t = 0
+    # attending only itself, and previews cache its K/V once per render. One reference (the pair's original); the
+    # target keeps the before-image's crop and shape.
+    edit_training=True,
+    edit_references=1,
+    edit_compiles=False,              # the reference branch gives each block a second, per-reference token stream
+    edit_note=("Pairs of an original and its edited version, the same crop and shape - about 40 pairs (20 at least). "
+               "Each photo 1 MP or larger, e.g. 1200x800; bigger is fine, Fizgig resizes them. The edit instruction "
+               "is the caption: say what changes, e.g. 'make it dusk' or 'turn the jacket red'. MOSS-Image edit "
+               "training is new in Fizgig: start at 0.25 MP with the Edit preset and judge it on previews."),
     workbench_follows_samples=True,
     workbench_checkpoint_follows_tick=True,   # Repair Studio / Royale render on SFT only while the Samples tick is on   # CFG 3 needs the Samples tab's negative (empty = the reference's default)
     activation_cache=True,            # Reuse unchanged blocks: step-1 replay; generate calls on_step before every step
@@ -366,6 +375,13 @@ MOSS_IMAGE = FamilyDescription(
         # runs, PR #195), so the floor is the 1e-4 that suits it (Peter's runs) and the run starts at ~1.4e-4
         # Fast first, so a first visit applies it (Peter, 27 Oct 2026)
         ("✨ MOSS-Image Fast (rank 16, 0.25 MP)", _preset(16, adaptive=("1e-4", "2e-4"), epochs=70, mp="0.25")),
+        # Edit: the reference port's shape (rank 32, AdamW 1e-4 in its train_cached.py) at Fizgig's smallest working
+        # point for a 12 GB card: 0.25 MP, rank 16, Muon. 20 epochs, saved every one - pick the epoch in LoRA Royale;
+        # an edit pair converges far quicker than a likeness LoRA (the reference samples at a few thousand steps).
+        ("✨ MOSS-Image Edit (rank 16, 0.25 MP) - fits 12 GB", _preset(16, lr=1e-4, epochs=20, mp="0.25", edit=True)),
+        # Edit Strong: rank 32 at 0.5 MP for harder edits, when the card has room (the reference's own rank).
+        ("✨ MOSS-Image Edit Strong (rank 32, 0.5 MP) - trickier edits",
+         _preset(32, lr=1e-4, epochs=20, mp="0.5", edit=True)),
         ("✨ MOSS-Image Standard (rank 32, 1e-4 to 2e-4)", _preset(32, adaptive=("1e-4", "2e-4"), epochs=70, face=True)),
         # Style on CAME (#416, Peter 28 Nov 2026): on an 8-picture papercut set Muon at 5e-5 learned no style in 50
         # epochs; CAME at 5e-5 had it by epoch 20, and still beat Muon at 5.5e-4, which moved the model as far
@@ -419,9 +435,10 @@ MOSS_IMAGE = FamilyDescription(
         ("Text conditioning: Qwen3.5-9B's final hidden state through the chat template with an open <think> block, "
          "unpadded, up to 4096 tokens. Keep the text encoder frozen.",
          f"{_PIPE} encode_prompt; Comfy-Org/ComfyUI comfy/text_encoders/moss_image.py; {_GUIDE} Post-Training"),
-        ("No edit or reference-image training: the released checkpoints are text-to-image only. 'Layout editing' "
-         "means regenerating from an edited layout prompt, not conditioning on a picture.",
-         f"{_REPORT} section 6 and 8; {_GUIDE}"),
+        ("Editing is Fizgig's port of Chenkin-x/Moss-Image-Edit, not a released checkpoint behaviour: the Base is "
+         "text-to-image only, but its RoPE keeps a reference-index axis. The reference is a VAE latent at t = 0, "
+         "attending only itself; text and target attend all three. One reference per pair.",
+         f"{_REPORT} section 6 and 8; github.com/Chenkin-x/Moss-Image-Edit (GPLv3, local use)"),
         ("No speed LoRA or distilled checkpoint yet (DMD distillation is announced as coming), so previews run the "
          "full 50 steps with CFG.", f"{_GUIDE} Few-Step Distillation"),
     ),

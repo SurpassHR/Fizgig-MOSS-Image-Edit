@@ -679,6 +679,9 @@ class FamilyDescription:
     # box keeping its value while the tick is off (MOSS-Image). Off: the strength box alone (0 = off)
     samples_turbo_tick: bool = False
     edit_training: bool = False       # Edit LoRA from before/after pairs (the driver's supports_references)
+    # an edit run may still torch.compile its blocks (the other edit families pack references into the same call);
+    # False where the reference branch changes a block's signature (MOSS-Image's separate reference stream)
+    edit_compiles: bool = True
     edit_note: str = ""               # the Edit LoRA section's "What you need" line: pair count and photo size
     # the most before-images an edited photo may have (photo.png, then photo_1.png, photo_2.png ... in the Originals
     # folder): the first is the original at the same crop, the others are extra references at their own shape. 1 =

@@ -4,7 +4,7 @@ This repository is a complete **Fizgig 9.8.9** source tree with **reference-cond
 
 Base: upstream tag [`v9.8.9`](https://github.com/shootthesound/Fizgig/releases/tag/v9.8.9), commit [`880ae79`](https://github.com/shootthesound/Fizgig/commit/880ae7994c06fa5edfd6401859f5ae8a1feee5d1). The standalone `git am` patch is [`patches/0001-Add-MOSS-Image-edit-training.patch`](patches/0001-Add-MOSS-Image-edit-training.patch).
 
-> **Unofficial and experimental.** This is not an upstream Fizgig release.
+> **Official fork build (experimental edit extension).** This is the official fork of Fizgig, not an upstream Fizgig release.
 >
 > **License:** the combined tree is **GPL-3.0**, because the edit implementation adapts [Chenkin-x/Moss-Image-Edit](https://github.com/Chenkin-x/Moss-Image-Edit) (GPL-3.0) to Fizgig's DiT/driver code. Fizgig itself is Apache-2.0; see [NOTICE](NOTICE) and [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt).
 

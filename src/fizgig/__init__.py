@@ -1,6 +1,12 @@
 # Fizgig - Independent LoRA Training Framework for Klein 9B
 __version__ = "0.1.0"
 
+# Repository identity: this source tree is the official fork of Fizgig.
+OFFICIAL_FORK = True
+FORK_LABEL = "official fork"
+UPSTREAM_REPO = "https://github.com/shootthesound/Fizgig"
+FORK_REPO = "https://github.com/SurpassHR/Fizgig-MOSS-Image-Edit"
+
 import os as _os
 # No telemetry: onnxruntime's Linux builds (1.29+) report a device ID and machine details to Microsoft unless this is
 # set, and Hugging Face's libraries send usage pings. Set before anything loads them; an existing value wins.
